@@ -27,6 +27,15 @@ TODO: EXAMPLE
 
 See the [docs.rs page]() for full details. This README focuses on the theory behind the project.
 
+### FIFO replacement
+
+`store::replacement::fifo::FifoReplacement::new(capacity, store).await?` wraps a
+`Store` with a nonzero entry capacity and evicts the oldest insertion first.
+Reads, overwrites, and updates preserve insertion order; deletion followed by
+reinsertion starts a new position. Prepopulated stores use their key iteration
+order, not historical insertion timestamps. Eviction failures abort insertion;
+if a subsequent write fails, an already evicted entry remains absent.
+
 ## Background
 
 This is a condensed discussion. For a more thorough, but still informal, exploration of these concepts refer to 
