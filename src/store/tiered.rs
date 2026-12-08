@@ -1,7 +1,9 @@
-use crate::{store::Store, CacheBrownsResult};
-use itertools::Itertools;
 use std::borrow::Borrow;
+
+use itertools::Itertools;
 use tokio::sync::RwLock;
+
+use crate::{store::Store, CacheBrownsResult};
 // Tiered works with ripple propagation
 // So, if you want an LRU 2 tier (for scenario where you really just
 // want memory cache that can persist between boots) you would do:

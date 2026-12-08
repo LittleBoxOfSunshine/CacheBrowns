@@ -1,8 +1,3 @@
-use crate::{
-    hydration::{CacheLookupSuccess, Hydrator},
-    managed_cache::CacheLookupFailure::NotFound,
-    CacheBrownsResult,
-};
 use std::{
     borrow::Borrow,
     future::Future,
@@ -10,7 +5,14 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+
 use thiserror::Error;
+
+use crate::{
+    hydration::{CacheLookupSuccess, Hydrator},
+    managed_cache::CacheLookupFailure::NotFound,
+    CacheBrownsResult,
+};
 
 #[derive(Error, Debug)]
 pub enum CacheLookupFailure {

@@ -1,5 +1,3 @@
-use itertools::Itertools;
-use serde::{Deserialize, Serialize};
 use std::{
     borrow::Borrow,
     collections::{hash_map::Drain, HashMap},
@@ -11,10 +9,12 @@ use std::{
     path::{Path, PathBuf},
     vec,
 };
+
+use itertools::Itertools;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 // TODO: Support the notion of versioning?
-
 use crate::{store::Store, CacheBrownsResult};
 
 /// Stores each element in a unique file, serialized. A single directory is used to represent the
@@ -472,14 +472,6 @@ pub type DiscreteFileStoreVolatileJson<Key, Value> =
 
 #[cfg(test)]
 mod tests {
-    use crate::store::{
-        discrete_files::{
-            DiscreteFileStoreNonVolatile, DiscreteFileStoreNonVolatileJson,
-            DiscreteFileStoreVolatileJson, JsonDiscreteFileSerializerDeserializer, Record,
-        },
-        Store,
-    };
-    use serde::{Deserialize, Serialize};
     use std::{
         collections::BTreeSet,
         fs,
@@ -488,7 +480,17 @@ mod tests {
         io::{Error, ErrorKind, Write},
         path::PathBuf,
     };
+
+    use serde::{Deserialize, Serialize};
     use tempdir::TempDir;
+
+    use crate::store::{
+        discrete_files::{
+            DiscreteFileStoreNonVolatile, DiscreteFileStoreNonVolatileJson,
+            DiscreteFileStoreVolatileJson, JsonDiscreteFileSerializerDeserializer, Record,
+        },
+        Store,
+    };
 
     const VALID_DATA1_KEY: u32 = 42;
     const VALID_DATA2_KEY: u32 = 43;

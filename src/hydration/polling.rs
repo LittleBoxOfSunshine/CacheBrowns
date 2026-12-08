@@ -1,12 +1,11 @@
-use crate::CacheBrownsResult;
+use std::{borrow::Borrow, sync::Arc, time::Duration};
+
 use interruptible_polling::tokio::{PollingTaskBuilder, PollingTaskHandle, TaskChecker};
 use itertools::Itertools;
-use std::{borrow::Borrow, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 
-use crate::{source_of_record::SourceOfRecord, store::Store};
-
 use super::{CacheLookupSuccess, Hydrator, StoreResult};
+use crate::{source_of_record::SourceOfRecord, store::Store, CacheBrownsResult};
 
 /// [`PollingHydrator`] initially hydrates values the same way that [`super::pull::PullHydrator`]
 /// does, by immediately fetching the missing data from the [`SourceOfRecord`], but it refreshes
@@ -173,12 +172,13 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crate::{
         hydration::{polling::PollingHydrator, CacheLookupSuccess, Hydrator},
         source_of_record::test_helpers::{MockSor, MockSorWrapper},
         store::test_helpers::{MockStore, MockStoreWrapper},
     };
-    use std::time::Duration;
 
     const CONTINUOUS: Duration = Duration::from_secs(0);
     const NEVER: Duration = Duration::MAX;
