@@ -2,7 +2,7 @@
 
 # CacheBrowns
 
-This crate provides a declarative, programmable managed cached for native applications as well as pre-implemented strategies
+This crate provides a declarative, programmable managed cache for native applications as well as pre-implemented strategies
 for common cache designs.
 
 It emphasizes *correctness* above all else. We're not trying to set performance records, we're eliminating entire
@@ -13,19 +13,140 @@ The second priority is flexibility. For maximum interoperability of components, 
 correctness is not a part of `Trait` contracts and certain optimizations (such as return by reference) are not mandatory
 for implementors. 
 
-Finally, speed is still important. References or [Cow](https://doc.rust-lang.org/std/borrow/enum.Cow.html) are used 
-whenever reasonable (meaning when doing so doesn't preclude by value usage) to avoid unnecessary copies and to allow for
-trait implementations that hold no in memory state to return references to.
+Finally, speed is still important. Traits accept borrowed keys where practical to
+avoid unnecessary key copies. Current read APIs return owned, cloneable values;
+applications with large values can consider reference-counted data. Performance
+depends on the chosen store, source, and validation strategy.
 
 Spiritually the concepts leveraged here are similar to "one-way data flow" and managed memory. It was inspired by a need
 to address cache invalidation bugs at scale for the millions of nodes in the eventually-consistent, distributed systems
 powering Azure IMDS and Azure Boost.
 
+## Project status
+
+CacheBrowns is experimental. The manifest currently identifies it as version
+`0.0.1`; APIs and behavior may change. Install from the repository and generate
+API documentation locally using the commands below. Evaluate the implementations
+and failure semantics for your workload before adopting them.
+
+The current implementation includes pull and polling hydration, in-memory and
+discrete-file stores, an LRU replacement wrapper, and tiered stores. The
+HTTP source adapter is a prototype requiring a user-supplied fetcher. The
+`concurrent` and `pub_sub` source modules and the `ttl` replacement module are
+placeholders, not available concurrency-control, subscription, or TTL
+implementations. The design goals below are not a guarantee that every strategy
+has been implemented.
+
 ## Usage
 
-TODO: EXAMPLE
+Use a Rust toolchain supporting edition 2024. From a checkout:
 
-See the [docs.rs page]() for full details. This README focuses on the theory behind the project.
+```sh
+cargo run --example tenant_routing
+cargo test
+cargo doc --no-deps --open
+```
+
+The generated API documentation is available locally at
+`target/doc/cache_browns/index.html`. For an application consuming the repository,
+add these dependencies to its `Cargo.toml` (pin a reviewed revision for
+reproducible builds):
+
+```toml
+[dependencies]
+cache_browns = { git = "https://github.com/LittleBoxOfSunshine/CacheBrowns", branch = "main" }
+tokio = { version = "1", features = ["rt"] }
+```
+
+### Compose a read-through cache
+
+A `SourceOfRecord` supplies retrieval and validity rules. A `Store` holds cached
+values. A `Hydrator` combines the two, and `ManagedCache` applies the policy for
+invalid entries. Applications read through the managed cache rather than writing
+to its store.
+
+This minimal source represents a fixed catalog snapshot. Its entries remain valid
+for the lifetime of the cache; a mutable catalog must instead implement an
+appropriate generation, expiration, or other domain-specific validity check.
+
+```rust
+use std::borrow::Borrow;
+
+use cache_browns::{
+    hydration::{CacheLookupSuccess, pull::PullHydrator},
+    managed_cache::{CacheLookupFailure, InvalidCacheEntryBehavior, ManagedCache},
+    source_of_record::SourceOfRecord,
+    store::memory::MemoryStore,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+struct Product {
+    price_cents: u64,
+}
+
+// Required by the current ManagedCache value bound.
+impl From<CacheLookupSuccess<Product>> for Product {
+    fn from(result: CacheLookupSuccess<Self>) -> Self {
+        result.into_inner()
+    }
+}
+
+struct CatalogSnapshot;
+
+impl SourceOfRecord for CatalogSnapshot {
+    type Key = u64;
+    type Value = Product;
+
+    async fn retrieve<Q: Borrow<u64> + Sync>(&self, key: &Q) -> Option<Product> {
+        (*key.borrow() == 42).then_some(Product { price_cents: 1299 })
+    }
+
+    async fn is_valid(&self, _key: &u64, _value: &Product) -> bool {
+        true // This snapshot is immutable.
+    }
+}
+
+async fn demo() -> Result<(), CacheLookupFailure> {
+    let mut cache = ManagedCache::new(
+        PullHydrator::new(MemoryStore::new(), CatalogSnapshot),
+        InvalidCacheEntryBehavior::ReturnNotValid,
+    );
+
+    assert!(matches!(cache.get(&42).await?, CacheLookupSuccess::Miss(_)));
+    let result = cache.get(&42).await?;
+    assert!(matches!(result, CacheLookupSuccess::Hit(_)));
+    assert_eq!(result.into_inner().price_cents, 1299);
+    assert!(matches!(cache.get(&99).await, Err(CacheLookupFailure::NotFound)));
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tokio::runtime::Builder::new_current_thread()
+        .build()?
+        .block_on(demo())?;
+    Ok(())
+}
+```
+
+`ManagedCache::get` takes `&mut self` and a reference to a key (or a type borrowing
+that key). Cloning the managed cache shares its hydrator rather than copying the
+store. The current managed-cache API requires the value's
+`From<CacheLookupSuccess<Value>>` implementation shown above.
+
+Successful reads retain their provenance:
+
+- `Miss(value)`: fetched because the store had no entry.
+- `Hit(value)`: the stored entry passed validation.
+- `Refresh(value)`: a stored entry was invalid and a replacement was fetched.
+- `Stale(value)`: a stored entry was invalid and refresh did not produce a value;
+  returned only with `InvalidCacheEntryBehavior::ReturnStale`.
+
+With `ReturnNotValid`, stale results become `CacheLookupFailure::NotValid`.
+If neither the store nor retrieval produces a value, the result is
+`CacheLookupFailure::NotFound`. `SourceOfRecord::retrieve` returns `Option`, so this
+API does not distinguish an absent record from an unavailable source. The source
+must ensure retrieved values are suitable for use; pull hydration validates
+existing cached entries, not newly retrieved values.
 
 ### Runnable example
 
@@ -41,16 +162,40 @@ In an actual service, the configuration generation would arrive through a local
 watch or subscription; the source adapter would fetch configuration from the
 control plane only when needed. This example does not implement that transport.
 
+### Choosing components
+
+- Start with [`PullHydrator`](src/hydration/pull.rs) for on-demand retrieval and
+  refresh. It does not coalesce simultaneous requests to the source; implement
+  that protection in your source if needed.
+- [`PollingHydrator`](src/hydration/polling.rs) refreshes tracked entries in the
+  background. It requires a running Tokio runtime and a polling interval; polling
+  is not a promise of instantaneous freshness.
+- [`MemoryStore`](src/store/memory.rs) is an unbounded in-memory store. Compose
+  [`LruReplacement`](src/store/replacement/lru.rs) to bound retention. Eviction
+  policy is separate from the source's validity rule.
+- [`DiscreteFileStoreVolatile` and `DiscreteFileStoreNonVolatile`](src/store/discrete_files.rs)
+  store serialized entries in a dedicated directory. Non-volatile reopening is
+  best-effort, reports unreadable paths, and requires considering schema changes;
+  it does not replace the source of record or provide a durable database.
+- [`TieredStore`](src/store/tiered.rs) composes stores into one logical store.
+  Choose whether read side effects should propagate to unused tiers.
+
+`stop_tracking` and `flush` are lifecycle/recovery operations, not a substitute
+for source validity rules. Check their failure results. Hydrators currently
+suppress store write errors: successful retrieval can still serve a read even
+when the store cannot retain it. See the [Store contract](src/store.rs) for the
+failure model.
+
 ## Background
 
-This is a condensed discussion. For a more thorough, but still informal, exploration of these concepts refer to 
-[the project announcement blog post](). For a complete, formal discussion of the theory independent of this 
-implementation see ["the whitepaper"]().
+The following is a condensed discussion of the design motivation and terminology.
+For implementation details, use the generated API documentation and linked source
+modules above.
 
 ### Cache Taxonomy
 
 - Replacement: Algorithm that guides how (or if) entries are evicted when the capacity limit is reached.
-- Hydration: The method by which data is retrieve and then stored
+- Hydration: The method by which data is retrieved and then stored
 - Store: The underlying location + format of cached data
 - Source of Record (SoR): The location the real data resides, used to hydrate the cache
 - Cache Usage Patterns:
@@ -62,7 +207,7 @@ implementation see ["the whitepaper"]().
         - Write-through: Write to cache, make a synchronous write to SoR before returning control flow
         - Write-behind: Write to cache, queue a non-blocking write to the SoR
 
-###  
+### Custom and Shared Caches
 
 For the sake of this discussion we'll think of caches as either `custom` and `shared`. Shared implementations would
 be examples like caching built into a client such as for HTTP or a database. Custom caches exist because there is no
@@ -114,6 +259,21 @@ not need to be handled by the application code, they can be injected as strategi
 
 This project welcomes contributions and suggestions. By making contributions, you agree that they will be made available
 under both licenses of this project.
+
+Before submitting a change, run:
+
+```sh
+cargo fmt --all -- --check
+cargo check --all-targets
+cargo test
+cargo test --doc
+cargo doc --no-deps
+```
+
+Examples should run without external services or credentials. Please include
+focused tests for changed behavior and document source freshness assumptions.
+See the [issue tracker](https://github.com/LittleBoxOfSunshine/CacheBrowns/issues)
+for current work.
 
 ## Acknowledgments
 
