@@ -314,6 +314,9 @@ where
 
     async fn poke<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) {
         self.store.poke(key).await;
+        if self.store.contains(key).await {
+            self.mark_as_most_recent(key);
+        }
     }
 
     async fn peek<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {

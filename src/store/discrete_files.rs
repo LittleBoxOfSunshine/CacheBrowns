@@ -501,6 +501,71 @@ mod tests {
     const VALID_DATA1: &str = "{\"key\": 42, \"value\": 42}";
     const VALID_DATA2: &str = "{\"key\": 43, \"value\": 42}";
 
+    #[tokio::test]
+    async fn tiered_lru_cache_reopens_disk_promotes_and_flushes_all_tiers() {
+        use std::{borrow::Borrow, num::NonZeroUsize};
+
+        use crate::{
+            hydration::{CacheLookupSuccess, Hydrator, pull::PullHydrator},
+            source_of_record::SourceOfRecord,
+            store::{
+                memory::MemoryStore,
+                replacement::lru::LruReplacement,
+                tiered::{RippleMode, TieredStore},
+            },
+        };
+
+        struct Offline;
+
+        impl SourceOfRecord for Offline {
+            type Key = u32;
+            type Value = u32;
+
+            async fn retrieve<Q: Borrow<u32> + Sync>(&self, _key: &Q) -> Option<u32> {
+                panic!("persisted records must not require upstream retrieval");
+            }
+
+            async fn is_valid(&self, _key: &u32, _value: &u32) -> bool {
+                true
+            }
+        }
+
+        let dir = TempDir::new("tiered-cache").unwrap();
+        {
+            let (disk, failures) =
+                DiscreteFileStoreNonVolatileBincode::<u32, Record<u32, u32>>::new(dir.path())
+                    .unwrap();
+            assert_eq!(0, failures.count());
+            let upper = LruReplacement::new(NonZeroUsize::new(1).unwrap(), MemoryStore::new())
+                .await
+                .unwrap();
+            let mut store = TieredStore::new(RippleMode::Unified, upper).tier(disk);
+            store.put(1, 10).await.unwrap();
+            store.put(2, 20).await.unwrap();
+            assert_eq!(Some(10), store.get(&1).await);
+            assert_eq!(Some(20), store.get(&2).await);
+        }
+        let (disk, failures) =
+            DiscreteFileStoreNonVolatileBincode::<u32, Record<u32, u32>>::new(dir.path()).unwrap();
+        assert_eq!(0, failures.count());
+        let upper = LruReplacement::new(NonZeroUsize::new(1).unwrap(), MemoryStore::new())
+            .await
+            .unwrap();
+        let store = TieredStore::new(RippleMode::Unified, upper).tier(disk);
+        let hydrator = PullHydrator::new(store, Offline);
+        assert_eq!(Some(CacheLookupSuccess::Hit(10)), hydrator.get(&1).await);
+        assert_eq!(Some(CacheLookupSuccess::Hit(20)), hydrator.get(&2).await);
+        hydrator.stop_tracking(&1).await.unwrap();
+        let flushed: BTreeSet<_> = hydrator.flush().await.map(Result::unwrap).collect();
+        assert_eq!(BTreeSet::from([2]), flushed);
+        drop(hydrator);
+        let (disk, failures) =
+            DiscreteFileStoreNonVolatileBincode::<u32, Record<u32, u32>>::new(dir.path()).unwrap();
+        assert_eq!(0, failures.count());
+        assert_eq!(0, disk.keys().await.count());
+        assert_eq!(0, fs::read_dir(dir.path()).unwrap().count());
+    }
+
     async fn validate_against_volatile<
         F: Fn(DiscreteFileStoreVolatileJson<u32, u32>, TempDir) -> Fut,
         Fut: Future<Output = ()>,
