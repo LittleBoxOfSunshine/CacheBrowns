@@ -36,6 +36,14 @@ reinsertion starts a new position. Prepopulated stores use their key iteration
 order, not historical insertion timestamps. Eviction failures abort insertion;
 if a subsequent write fails, an already evicted entry remains absent.
 
+### LIFO replacement
+
+`store::replacement::lifo::LifoReplacement::new(capacity, store).await?` instead
+evicts the newest resident insertion **before** admitting a new key (the incoming
+key is not its own victim). Reads, overwrites, updates, initialization, and
+failure handling follow the same insertion-order rules as FIFO above; excess
+prepopulated entries are removed from the end of the key iteration order.
+
 ## Background
 
 This is a condensed discussion. For a more thorough, but still informal, exploration of these concepts refer to 
