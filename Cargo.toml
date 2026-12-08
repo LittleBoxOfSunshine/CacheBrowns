@@ -16,7 +16,7 @@ http-cache-semantics = "3.0.0"
 interruptible_polling = { version = "0.4.1", features = ["tokio"] }
 itertools = "0.15.0"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.156", features = ["std"] }
+serde_json = { version = "1.0.157", features = ["std"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "sync"] }
 tower-service = "0.3.3"
