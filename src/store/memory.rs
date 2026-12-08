@@ -1,4 +1,4 @@
-use crate::{store::Store, CacheBrownsResult};
+use crate::{CacheBrownsResult, store::Store};
 use itertools::Itertools;
 use std::{borrow::Borrow, collections::HashMap, vec};
 
@@ -83,7 +83,7 @@ impl<Key: Clone + Eq + std::hash::Hash + Send + Sync, Value: Clone + Send + Sync
 
 #[cfg(test)]
 mod tests {
-    use crate::store::{memory::MemoryStore, Store};
+    use crate::store::{Store, memory::MemoryStore};
     use std::collections::HashMap;
 
     #[tokio::test]

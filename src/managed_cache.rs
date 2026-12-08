@@ -1,7 +1,7 @@
 use crate::{
+    CacheBrownsResult,
     hydration::{CacheLookupSuccess, Hydrator},
     managed_cache::CacheLookupFailure::NotFound,
-    CacheBrownsResult,
 };
 use std::{
     borrow::Borrow,

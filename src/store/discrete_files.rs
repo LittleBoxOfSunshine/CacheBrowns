@@ -2,7 +2,7 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Borrow,
-    collections::{hash_map::Drain, HashMap},
+    collections::{HashMap, hash_map::Drain},
     fmt::Debug,
     fs,
     fs::File,
@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 // TODO: Support the notion of versioning?
 
-use crate::{store::Store, CacheBrownsResult};
+use crate::{CacheBrownsResult, store::Store};
 
 /// Stores each element in a unique file, serialized. A single directory is used to represent the
 /// store. No other files are permitted to be co-located in the directory. Violating this requirement
@@ -65,7 +65,7 @@ where
 
     fn rehydrate_index(
         store: &mut DiscreteFileStoreNonVolatile<Key, Record<Key, Value>, Serde>,
-    ) -> Result<impl Iterator<Item = PathBuf>, Error> {
+    ) -> Result<impl Iterator<Item = PathBuf> + use<Key, Value, Serde>, Error> {
         fs::create_dir_all(store.cache_directory.as_path())?;
         let mut failures = Vec::new();
 
@@ -341,14 +341,11 @@ where
     Serde: DiscreteFileSerializerDeserializer<Value> + Send,
 {
     // Checking index an extra time is way faster than going to disk.
-    if let Some(path) = index.get(key) {
-        if let Some(value) = get::<Serde, Value>(path) {
-            if let Some(key) = delete(index, key)? {
-                // SAFETY: Above, we already checked confirmed key is present in index
-                index.remove(&key).unwrap();
-                return Ok(Some((key, value)));
-            }
-        }
+    if let Some(path) = index.get(key)
+        && let Some(value) = get::<Serde, Value>(path)
+        && let Some(key) = delete(index, key)?
+    {
+        return Ok(Some((key, value)));
     }
 
     Ok(None)
@@ -439,6 +436,7 @@ where
     }
 }
 
+/// Uses bincode's standard configuration for binary serialization.
 pub struct BincodeDiscreteFileSerializerDeserializer<Value>
 where
     for<'a> Value: Serialize + Deserialize<'a>,
@@ -451,13 +449,18 @@ impl<Value> DiscreteFileSerializerDeserializer<Value>
 where
     for<'a> Value: Serialize + Deserialize<'a>,
 {
-    fn serialize(buffered_writer: BufWriter<File>, value: &Value) -> CacheBrownsResult<()> {
-        bincode::serialize_into(buffered_writer, &value)
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + 'static>)
+    fn serialize(mut buffered_writer: BufWriter<File>, value: &Value) -> CacheBrownsResult<()> {
+        bincode::serde::encode_into_std_write(
+            value,
+            &mut buffered_writer,
+            bincode::config::standard(),
+        )
+        .map(|_| ())
+        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + 'static>)
     }
 
-    fn deserialize(buffered_reader: BufReader<File>) -> Option<Value> {
-        serde_json::from_reader(buffered_reader).ok()
+    fn deserialize(mut buffered_reader: BufReader<File>) -> Option<Value> {
+        bincode::serde::decode_from_std_read(&mut buffered_reader, bincode::config::standard()).ok()
     }
 }
 
@@ -473,11 +476,12 @@ pub type DiscreteFileStoreVolatileJson<Key, Value> =
 #[cfg(test)]
 mod tests {
     use crate::store::{
+        Store,
         discrete_files::{
-            DiscreteFileStoreNonVolatile, DiscreteFileStoreNonVolatileJson,
+            DiscreteFileStoreNonVolatile, DiscreteFileStoreNonVolatileBincode,
+            DiscreteFileStoreNonVolatileJson, DiscreteFileStoreVolatileBincode,
             DiscreteFileStoreVolatileJson, JsonDiscreteFileSerializerDeserializer, Record,
         },
-        Store,
     };
     use serde::{Deserialize, Serialize};
     use std::{
@@ -777,6 +781,45 @@ mod tests {
         assert_eq!(foo, store.get(&32).await.unwrap())
     }
 
+    #[tokio::test]
+    async fn bincode_volatile_round_trip() {
+        let dir = TempDir::new("test").unwrap();
+        let mut store = DiscreteFileStoreVolatileBincode::new(dir.path()).unwrap();
+        let value = (256_u64, String::from("cache"));
+        store.put(42_u32, value.clone()).await.unwrap();
+
+        assert_eq!(store.get(&42).await, Some(value.clone()));
+        assert_eq!(store.take(&42).await.unwrap(), Some((42, value)));
+        assert_eq!(store.get(&42).await, None);
+    }
+
+    #[tokio::test]
+    async fn bincode_standard_format_survives_restarts() {
+        // Standard encoding: key 42, u64 value 256 (marker 251 + u16), then a length-prefixed string.
+        const STANDARD_RECORD: &[u8] = &[42, 251, 0, 1, 3, b'a', b'b', b'c'];
+        let dir = TempDir::new("test").unwrap();
+        let path = dir.path().join("record");
+        fs::write(&path, STANDARD_RECORD).unwrap();
+        let value = (256_u64, String::from("abc"));
+        {
+            let (mut store, failures) = DiscreteFileStoreNonVolatileBincode::<
+                u32,
+                Record<u32, (u64, String)>,
+            >::new(dir.path())
+            .unwrap();
+            assert_eq!(failures.count(), 0);
+            assert_eq!(store.get(&42).await, Some(value.clone()));
+            store.put(42, value.clone()).await.unwrap();
+            assert_eq!(fs::read(&path).unwrap(), STANDARD_RECORD);
+        }
+
+        let (store, failures) =
+            DiscreteFileStoreNonVolatileBincode::<u32, Record<u32, (u64, String)>>::new(dir.path())
+                .unwrap();
+        assert_eq!(failures.count(), 0);
+        assert_eq!(store.get(&42).await, Some(value));
+    }
+
     fn empty_volatile_store() -> (DiscreteFileStoreVolatileJson<u32, u32>, TempDir) {
         let dir = TempDir::new("test").unwrap();
         (DiscreteFileStoreVolatileJson::new(dir.path()).unwrap(), dir)
@@ -791,8 +834,8 @@ mod tests {
         (store, dir)
     }
 
-    fn create_volatile_scenario(
-    ) -> Result<(DiscreteFileStoreVolatileJson<u32, u32>, TempDir), Error> {
+    fn create_volatile_scenario()
+    -> Result<(DiscreteFileStoreVolatileJson<u32, u32>, TempDir), Error> {
         create_files(DiscreteFileStoreVolatileJson::new, true)
     }
 

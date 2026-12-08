@@ -2,7 +2,7 @@
 name = "cache_browns"
 description = "A general-purpose programmable, declarative cache"
 version = "0.0.1"
-edition = "2021"
+edition = "2024"
 authors = ["Chris Henk <chris.henk@unobtainium.software>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/LittleBoxOfSunshine/CacheBrowns"
@@ -10,20 +10,20 @@ readme = "README.md"
 keywords = ["cache"]
 
 [dependencies]
-bincode = "1.3.3"
-http = "1.2.0"
-http-cache-semantics = "2.1.0"
-interruptible_polling = { version = "0.3.0", features = ["tokio"] }
-itertools = "0.14.0"
-serde = { version = "1.0.217", features = ["derive"] }
-serde_json = { version = "1.0.134", features = ["std"] }
-thiserror = "2.0.9"
-tokio = { version = "1.40.0", features = ["rt", "sync"] }
+bincode = { version = "2.0.1", default-features = false, features = ["std", "serde"] }
+http = "1.6.0"
+http-cache-semantics = "3.0.0"
+interruptible_polling = { version = "0.4.1", features = ["tokio"] }
+itertools = "0.15.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.156", features = ["std"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt", "sync"] }
 tower-service = "0.3.3"
-trait-variant = "0.1.2"
-uuid = { version = "1.11.0", features = ["v4"] }
+trait-variant = "0.1.3"
+uuid = { version = "1.29.3", features = ["v4"] }
 
 [dev-dependencies]
-mockall = "0.13.1"
+mockall = "0.15.0"
 tempdir = "0.3.7"
-test-case = "3.3.1"
+test-case = "3.4.1"

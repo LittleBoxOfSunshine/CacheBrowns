@@ -1,6 +1,6 @@
 // This implementation borrows heavily from https://crates.io/crates/lru
 
-use crate::{store::Store, CacheBrownsResult};
+use crate::{CacheBrownsResult, store::Store};
 use itertools::Itertools;
 use std::{
     borrow::Borrow,
@@ -222,7 +222,10 @@ where
 
     async fn try_delete_last(&mut self) -> CacheBrownsResult<()> {
         unsafe {
-            // SAFETY: max_capacity is non-zero, so if this executes tail.previous != head
+            // SAFETY: put and remove_excess_entries call this only when the index length is
+            // at least the nonzero capacity, so `tail.previous` is a real, initialized entry.
+            // The underlying delete leaves usage metadata unchanged, and &mut self gives
+            // exclusive access through removal from the list and index.
             let _ = self
                 .store
                 .delete((*(*self.tail).previous).key.assume_init_ref())
@@ -234,18 +237,29 @@ where
         Ok(())
     }
 
+    /// # Safety
+    /// The usage list must be nonempty and consistent with the index. Its entries must be live,
+    /// uniquely owned Box allocations with initialized keys. No concurrent access to the usage
+    /// metadata may occur during removal.
     unsafe fn remove_last_entry_from_index(&self) {
         let last_key = KeyRef {
+            // SAFETY: The caller guarantees tail.previous is a live entry with an initialized key.
             key: unsafe { &(*(*(*self.tail).previous).key.as_ptr()) },
         };
 
         let last_entry = self.index.borrow_mut().remove(&last_key).unwrap();
         let last_entry_ptr: *mut Entry<Key> = last_entry.as_ptr();
 
-        (*last_entry_ptr).key.assume_init_drop();
+        // SAFETY: Removing the index entry does not drop its allocation or initialized key.
+        unsafe {
+            (*last_entry_ptr).key.assume_init_drop();
+        }
 
         self.detach(last_entry_ptr);
-        let _ = Box::from_raw(last_entry_ptr);
+        // SAFETY: The entry is now unlinked and unindexed; reclaim its uniquely owned Box once.
+        unsafe {
+            let _ = Box::from_raw(last_entry_ptr);
+        }
     }
 }
 
@@ -385,14 +399,14 @@ where
 mod tests {
     use crate::store::test_helpers::{MockStore, MockStoreWrapper};
     use crate::{
+        CacheBrownsResult,
         store::{
+            Store,
             memory::MemoryStore,
             replacement::lru::{KeyRef, LruReplacement},
-            Store,
         },
-        CacheBrownsResult,
     };
-    use itertools::{assert_equal, Itertools};
+    use itertools::{Itertools, assert_equal};
     use std::{
         borrow::Borrow, collections::BTreeSet, fmt::Debug, hash::Hash, io::ErrorKind,
         num::NonZeroUsize, ptr, vec,
@@ -626,7 +640,7 @@ mod tests {
                         Ok(key as i32)
                     } else {
                         let error: CacheBrownsResult<i32> =
-                            Err(Box::new(std::io::Error::new(ErrorKind::Other, "")));
+                            Err(Box::new(std::io::Error::other("")));
                         error
                     }
                 })
@@ -697,12 +711,14 @@ mod tests {
 
     #[tokio::test]
     async fn store_has_too_much_initial_data_purge_fails() {
-        assert!(LruReplacement::new(
-            NonZeroUsize::new(1).unwrap(),
-            FailingMemoryStore::new_with_n_items(3)
-        )
-        .await
-        .is_err());
+        assert!(
+            LruReplacement::new(
+                NonZeroUsize::new(1).unwrap(),
+                FailingMemoryStore::new_with_n_items(3)
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -849,7 +865,7 @@ mod tests {
             &mut self,
             _key: &Q,
         ) -> CacheBrownsResult<Option<Self::Key>> {
-            Err(Box::new(std::io::Error::new(ErrorKind::Other, "stub")))
+            Err(Box::new(std::io::Error::other("stub")))
         }
 
         async fn take<Q: Borrow<Self::Key> + Sync>(
