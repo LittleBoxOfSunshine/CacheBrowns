@@ -87,8 +87,9 @@ pub trait SourceOfRecord {
 
 #[cfg(test)]
 pub mod test_helpers {
-    use super::*;
     use mockall::automock;
+
+    use super::*;
 
     pub struct Sor {}
 

@@ -1,6 +1,8 @@
-use crate::{CacheBrownsResult, store::Store};
-use itertools::Itertools;
 use std::{borrow::Borrow, collections::HashMap, vec};
+
+use itertools::Itertools;
+
+use crate::{CacheBrownsResult, store::Store};
 
 /// A [`MemoryStore`] is a wrapper around [`HashMap`] that satisfies [`Store`].
 #[derive(Default)]
@@ -83,8 +85,9 @@ impl<Key: Clone + Eq + std::hash::Hash + Send + Sync, Value: Clone + Send + Sync
 
 #[cfg(test)]
 mod tests {
-    use crate::store::{Store, memory::MemoryStore};
     use std::collections::HashMap;
+
+    use crate::store::{Store, memory::MemoryStore};
 
     #[tokio::test]
     async fn flush() {

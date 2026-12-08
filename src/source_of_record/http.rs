@@ -1,9 +1,10 @@
-use crate::source_of_record::SourceOfRecord;
+use std::{borrow::Borrow, time::SystemTime};
+
 use http::{Request, Response};
 use http_cache_semantics::{AfterResponse, BeforeRequest, CacheOptions, CachePolicy};
 use serde::{Deserialize, Serialize};
-use std::borrow::Borrow;
-use std::time::SystemTime;
+
+use crate::source_of_record::SourceOfRecord;
 
 /// Implements an HTTP [`SourceOfRecord`] that respects cache control headers by wrapping an
 /// implementation of [`HttpFetcher`]. Server errors (5xx) yield no value, so an error body

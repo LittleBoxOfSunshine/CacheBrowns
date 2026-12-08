@@ -1,12 +1,11 @@
-use crate::CacheBrownsResult;
+use std::{borrow::Borrow, sync::Arc, time::Duration};
+
 use interruptible_polling::tokio::{PollingTaskBuilder, PollingTaskHandle, TaskChecker};
 use itertools::Itertools;
-use std::{borrow::Borrow, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 
-use crate::{source_of_record::SourceOfRecord, store::Store};
-
 use super::{CacheLookupSuccess, Hydrator, StoreResult};
+use crate::{CacheBrownsResult, source_of_record::SourceOfRecord, store::Store};
 
 /// [`PollingHydrator`] initially hydrates values the same way that [`super::pull::PullHydrator`]
 /// does, by immediately fetching the missing data from the [`SourceOfRecord`], but it refreshes
@@ -176,6 +175,21 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        borrow::Borrow,
+        collections::HashMap,
+        future::Future,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use interruptible_polling::tokio::PollingTaskBuilder;
+    use mockall::predicate::eq;
+    use tokio::sync::{Notify, RwLock};
+
     use super::InnerState;
     use crate::{
         hydration::{CacheLookupSuccess, Hydrator, polling::PollingHydrator},
@@ -189,19 +203,6 @@ mod tests {
             test_helpers::{MockStore, MockStoreWrapper},
         },
     };
-    use interruptible_polling::tokio::PollingTaskBuilder;
-    use mockall::predicate::eq;
-    use std::{
-        borrow::Borrow,
-        collections::HashMap,
-        future::Future,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-        time::Duration,
-    };
-    use tokio::sync::{Notify, RwLock};
 
     const CONTINUOUS: Duration = Duration::from_secs(0);
     const NEVER: Duration = Duration::MAX;

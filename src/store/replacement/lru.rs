@@ -1,7 +1,5 @@
 // This implementation borrows heavily from https://crates.io/crates/lru
 
-use crate::{CacheBrownsResult, store::Store};
-use itertools::Itertools;
 use std::{
     borrow::Borrow,
     cell::RefCell,
@@ -13,6 +11,10 @@ use std::{
     ptr::NonNull,
     vec,
 };
+
+use itertools::Itertools;
+
+use crate::{CacheBrownsResult, store::Store};
 
 #[derive(Eq, Debug)]
 struct KeyRef<Key>
@@ -397,21 +399,23 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::store::test_helpers::{MockStore, MockStoreWrapper};
+    use std::{
+        borrow::Borrow, collections::BTreeSet, fmt::Debug, hash::Hash, io::ErrorKind,
+        num::NonZeroUsize, ptr, vec,
+    };
+
+    use itertools::{Itertools, assert_equal};
+    use test_case::test_case;
+
     use crate::{
         CacheBrownsResult,
         store::{
             Store,
             memory::MemoryStore,
             replacement::lru::{KeyRef, LruReplacement},
+            test_helpers::{MockStore, MockStoreWrapper},
         },
     };
-    use itertools::{Itertools, assert_equal};
-    use std::{
-        borrow::Borrow, collections::BTreeSet, fmt::Debug, hash::Hash, io::ErrorKind,
-        num::NonZeroUsize, ptr, vec,
-    };
-    use test_case::test_case;
 
     async fn lru(max_capacity: usize) -> LruReplacement<u32, u32, MemoryStore<u32, u32>> {
         let store = MemoryStore::new();
