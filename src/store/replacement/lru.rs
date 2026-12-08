@@ -487,6 +487,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn poke_protects_the_touched_entry_from_eviction() {
+        let mut store = lru(2).await;
+        store.put(0, 10).await.unwrap();
+        store.put(1, 20).await.unwrap();
+
+        store.poke(&0).await;
+        store.put(2, 30).await.unwrap();
+
+        assert_eq!(Some(10), store.peek(&0).await);
+        assert_eq!(None, store.peek(&1).await);
+        assert_eq!(Some(30), store.peek(&2).await);
+    }
+
+    #[tokio::test]
+    async fn poke_on_missing_key_does_not_change_eviction_order() {
+        let mut store = lru(2).await;
+        store.poke(&99).await;
+        store.put(0, 10).await.unwrap();
+        store.put(1, 20).await.unwrap();
+
+        store.poke(&99).await;
+        store.put(2, 30).await.unwrap();
+
+        assert!(!store.contains(&99).await);
+        assert_eq!(None, store.peek(&0).await);
+        assert_eq!(Some(20), store.peek(&1).await);
+        assert_eq!(Some(30), store.peek(&2).await);
+    }
+
+    #[tokio::test]
     async fn put_existing_value_updates_and_marked_latest() {
         let mut store = lru(2).await;
         store.put(0, 1).await.unwrap();
