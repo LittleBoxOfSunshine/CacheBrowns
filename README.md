@@ -27,6 +27,20 @@ TODO: EXAMPLE
 
 See the [docs.rs page]() for full details. This README focuses on the theory behind the project.
 
+### Runnable example
+
+Run `cargo run --example tenant_routing` from this checkout. The
+[tenant routing example](examples/tenant_routing.rs) composes `ManagedCache`,
+`PullHydrator`, a `MemoryStore`, and a custom `SourceOfRecord`. It simulates a
+service's configuration control plane entirely in memory: a cold read, a cache hit,
+a generation-based refresh, a failed refresh with stale data rejected, recovery,
+and an unknown tenant. Assertions verify the lookup outcomes and source retrieval
+count. It uses no network, credentials, timers, or additional dependencies.
+
+In an actual service, the configuration generation would arrive through a local
+watch or subscription; the source adapter would fetch configuration from the
+control plane only when needed. This example does not implement that transport.
+
 ## Background
 
 This is a condensed discussion. For a more thorough, but still informal, exploration of these concepts refer to 
