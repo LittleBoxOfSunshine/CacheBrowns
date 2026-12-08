@@ -4,11 +4,21 @@ use http::{Request, Response};
 use http_cache_semantics::{AfterResponse, BeforeRequest, CacheOptions, CachePolicy};
 use serde::{Deserialize, Serialize};
 
-use crate::source_of_record::SourceOfRecord;
+use crate::{CacheBrownsResult, source_of_record::SourceOfRecord};
+
+/// HTTP failures are distinct from an authoritative absence of data.
+#[derive(Debug, thiserror::Error)]
+pub enum HttpSourceError {
+    #[error("HTTP source returned server error {0}")]
+    ServerStatus(http::StatusCode),
+    #[error("HTTP response {0} did not contain a usable value")]
+    MissingValue(http::StatusCode),
+}
 
 /// Implements an HTTP [`SourceOfRecord`] that respects cache control headers by wrapping an
-/// implementation of [`HttpFetcher`]. Server errors (5xx) yield no value, so an error body
-/// cannot populate the cache or replace a stored value during revalidation.
+/// implementation of [`HttpFetcher`]. Fallible retrieval reports server errors (5xx) as
+/// [`HttpSourceError`]; compatibility retrieval reports the error and yields no value. An error
+/// body cannot populate the cache or replace a stored value during revalidation.
 pub struct HttpDataSourceOfRecord<F> {
     fetcher: F,
     cache_options: CacheOptions,
@@ -46,6 +56,7 @@ pub trait HttpFetcher {
     /// Create (not send) a [`Request`] for the given key. Implementors don't need to consider cache
     /// control headers. Create the request as you normally would if caching wasn't considered.
     ///
+    /// Compatibility request creation. Override [`Self::try_create_request`] to preserve failures.
     /// Return `None` if the request cannot be created for some reason (e.g. if auth headers are
     /// required and a login attempt failed).
     async fn create_request(&self, key: &Self::Key) -> Option<Request<Self::RequestBody>>;
@@ -59,10 +70,27 @@ pub trait HttpFetcher {
     /// may answer `304 Not Modified`, in which case there is no new body to parse: return the
     /// response with a value of [`None`] and the previously cached value is reused. For every other
     /// response the value must be [`Some`]. Return [`None`] when no usable response was received.
+    /// Override [`Self::try_fetch`] to distinguish transport/parsing failures from an absent result.
     async fn fetch(
         &self,
         request: Request<Self::RequestBody>,
     ) -> Option<(Response<Self::ResponseBody>, Option<Self::Value>)>;
+
+    /// Fallible counterpart of request creation. Override to preserve authentication/build errors.
+    async fn try_create_request(
+        &self,
+        key: &Self::Key,
+    ) -> CacheBrownsResult<Option<Request<Self::RequestBody>>> {
+        async { Ok(self.create_request(key).await) }
+    }
+
+    /// Fallible counterpart of fetching. Override to preserve transport and parsing errors.
+    async fn try_fetch(
+        &self,
+        request: Request<Self::RequestBody>,
+    ) -> CacheBrownsResult<Option<(Response<Self::ResponseBody>, Option<Self::Value>)>> {
+        async { Ok(self.fetch(request).await) }
+    }
 }
 
 /// Default [`CacheOptions`] when custom ones aren't provided.
@@ -81,7 +109,16 @@ where
     type Value = HttpRecord<F::Value>;
 
     async fn retrieve<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
-        let request = self.fetcher.create_request(key.borrow()).await?;
+        crate::legacy_lookup(self.try_retrieve(key).await, "http.retrieve")
+    }
+
+    async fn try_retrieve<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
+        let Some(request) = self.fetcher.try_create_request(key.borrow()).await? else {
+            return Ok(None);
+        };
         self.fetch_value(&request).await
     }
 
@@ -90,14 +127,27 @@ where
         key: &Q,
         current_value: &V,
     ) -> Option<Self::Value> {
-        let request = self.fetcher.create_request(key.borrow()).await?;
+        crate::legacy_lookup(
+            self.try_retrieve_with_hint(key, current_value).await,
+            "http.revalidate",
+        )
+    }
+
+    async fn try_retrieve_with_hint<Q: Borrow<Self::Key> + Sync, V: Borrow<Self::Value> + Sync>(
+        &self,
+        key: &Q,
+        current_value: &V,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
+        let Some(request) = self.fetcher.try_create_request(key.borrow()).await? else {
+            return Ok(None);
+        };
         let current = current_value.borrow();
 
         match current
             .cache_policy
             .before_request(&request, SystemTime::now())
         {
-            BeforeRequest::Fresh(_) => Some(current.clone()),
+            BeforeRequest::Fresh(_) => Ok(Some(current.clone())),
             BeforeRequest::Stale {
                 request: revalidation,
                 matches: true,
@@ -122,21 +172,23 @@ where
     async fn fetch_value(
         &self,
         request: &Request<<F as HttpFetcher>::RequestBody>,
-    ) -> Option<HttpRecord<<F as HttpFetcher>::Value>> {
-        let (response, value) = self.fetcher.fetch(request.clone()).await?;
+    ) -> CacheBrownsResult<Option<HttpRecord<<F as HttpFetcher>::Value>>> {
+        let Some((response, value)) = self.fetcher.try_fetch(request.clone()).await? else {
+            return Ok(None);
+        };
         if response.status().is_server_error() {
-            return None;
+            return Err(Box::new(HttpSourceError::ServerStatus(response.status())));
         }
 
-        Some(HttpRecord {
-            inner: value?,
+        Ok(Some(HttpRecord {
+            inner: value.ok_or_else(|| HttpSourceError::MissingValue(response.status()))?,
             cache_policy: CachePolicy::new_options(
                 request,
                 &response,
                 SystemTime::now(),
                 self.cache_options,
             ),
-        })
+        }))
     }
 
     /// Send a revalidation request built from the stored policy. A `304 Not Modified` keeps the
@@ -145,24 +197,26 @@ where
         &self,
         current: &HttpRecord<<F as HttpFetcher>::Value>,
         request: Request<<F as HttpFetcher>::RequestBody>,
-    ) -> Option<HttpRecord<<F as HttpFetcher>::Value>> {
-        let (response, value) = self.fetcher.fetch(request.clone()).await?;
+    ) -> CacheBrownsResult<Option<HttpRecord<<F as HttpFetcher>::Value>>> {
+        let Some((response, value)) = self.fetcher.try_fetch(request.clone()).await? else {
+            return Ok(None);
+        };
         if response.status().is_server_error() {
-            return None;
+            return Err(Box::new(HttpSourceError::ServerStatus(response.status())));
         }
 
         match current
             .cache_policy
             .after_response(&request, &response, SystemTime::now())
         {
-            AfterResponse::NotModified(cache_policy, _) => Some(HttpRecord {
+            AfterResponse::NotModified(cache_policy, _) => Ok(Some(HttpRecord {
                 inner: current.inner.clone(),
                 cache_policy,
-            }),
-            AfterResponse::Modified(cache_policy, _) => Some(HttpRecord {
-                inner: value?,
+            })),
+            AfterResponse::Modified(cache_policy, _) => Ok(Some(HttpRecord {
+                inner: value.ok_or_else(|| HttpSourceError::MissingValue(response.status()))?,
                 cache_policy,
-            }),
+            })),
         }
     }
 }
@@ -192,6 +246,78 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+
+    #[tokio::test]
+    async fn fallible_retrieval_distinguishes_server_failure_from_no_value() {
+        let source = sor(vec![Some((response(503, &[]), Some("error body".into())))]);
+        let error = source.try_retrieve(&1).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<HttpSourceError>(),
+            Some(HttpSourceError::ServerStatus(
+                http::StatusCode::SERVICE_UNAVAILABLE
+            ))
+        ));
+
+        let absent = HttpDataSourceOfRecord::new(MockFetcher::without_requests());
+        assert!(absent.try_retrieve(&1).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn fallible_fetcher_preserves_request_and_transport_causes() {
+        struct FailingFetcher {
+            reject_request: bool,
+        }
+
+        impl HttpFetcher for FailingFetcher {
+            type Key = u32;
+            type Value = String;
+            type RequestBody = ();
+            type ResponseBody = ();
+
+            async fn create_request(&self, _key: &u32) -> Option<Request<()>> {
+                Some(Request::new(()))
+            }
+
+            async fn fetch(&self, _request: Request<()>) -> Option<FetchResult> {
+                None
+            }
+
+            async fn try_create_request(
+                &self,
+                key: &u32,
+            ) -> CacheBrownsResult<Option<Request<()>>> {
+                if self.reject_request {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "authentication failed",
+                    )));
+                }
+                Ok(self.create_request(key).await)
+            }
+
+            async fn try_fetch(
+                &self,
+                _request: Request<()>,
+            ) -> CacheBrownsResult<Option<FetchResult>> {
+                Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "transport failed",
+                )))
+            }
+        }
+
+        for (reject_request, expected) in [
+            (true, std::io::ErrorKind::PermissionDenied),
+            (false, std::io::ErrorKind::ConnectionRefused),
+        ] {
+            let source = HttpDataSourceOfRecord::new(FailingFetcher { reject_request });
+            let error = source.try_retrieve(&1).await.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                expected
+            );
+        }
+    }
 
     type FetchResult = (Response<()>, Option<String>);
 

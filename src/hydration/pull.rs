@@ -36,23 +36,38 @@ where
         &self,
         key: &Q,
     ) -> Option<CacheLookupSuccess<Self::Value>> {
-        let value = self.store.read().await.get(key).await;
-        match value {
+        crate::legacy_lookup(self.try_get(key).await, "pull.get")
+    }
+
+    async fn try_get<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<CacheLookupSuccess<Self::Value>>> {
+        let value = match self.store.read().await.try_get(key).await {
+            Ok(value) => value,
+            Err(error) => {
+                crate::report_error("pull.read", error.as_ref());
+                None
+            }
+        };
+        Ok(match value {
             Some(value) => self.try_use_cached_value(key.borrow(), value).await,
-            None => match self.data_source.retrieve(key).await {
+            None => match self.data_source.try_retrieve(key).await? {
                 Some(value) => {
-                    // TODO: During telemetry pass, consider making this not silent
-                    let _ = self
+                    if let Err(error) = self
                         .store
                         .write()
                         .await
                         .put(key.borrow().clone(), value.clone())
-                        .await;
+                        .await
+                    {
+                        crate::report_error("pull.persist_miss", error.as_ref());
+                    }
                     Some(CacheLookupSuccess::new(StoreResult::NotFound, true, value))
                 }
                 None => None,
             },
-        }
+        })
     }
 
     async fn flush(&self) -> Self::FlushResultIterator {
@@ -87,22 +102,28 @@ where
         if self.data_source.is_valid(key, &value).await {
             Some(CacheLookupSuccess::new(StoreResult::Valid, false, value))
         } else {
-            match self.data_source.retrieve_with_hint(key, &value).await {
-                Some(new_value) => {
-                    // TODO: During telemetry pass, consider making this not silent
-                    let _ = self
+            match self.data_source.try_retrieve_with_hint(key, &value).await {
+                Ok(Some(new_value)) => {
+                    if let Err(error) = self
                         .store
                         .write()
                         .await
                         .put((*key).clone(), new_value.clone())
-                        .await;
+                        .await
+                    {
+                        crate::report_error("pull.persist_refresh", error.as_ref());
+                    }
                     Some(CacheLookupSuccess::new(
                         StoreResult::Invalid,
                         true,
                         new_value,
                     ))
                 }
-                None => Some(CacheLookupSuccess::new(StoreResult::Invalid, false, value)),
+                Ok(None) => Some(CacheLookupSuccess::new(StoreResult::Invalid, false, value)),
+                Err(error) => {
+                    crate::report_error("pull.refresh_source", error.as_ref());
+                    Some(CacheLookupSuccess::new(StoreResult::Invalid, false, value))
+                }
             }
         }
     }

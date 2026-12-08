@@ -13,9 +13,12 @@ use std::{
 
 use cache_browns::{
     CacheBrownsResult,
-    hydration::{CacheLookupSuccess, polling::PollingHydrator, pull::PullHydrator},
+    hydration::{CacheLookupSuccess, Hydrator, polling::PollingHydrator, pull::PullHydrator},
     managed_cache::{CacheLookupFailure, InvalidCacheEntryBehavior, ManagedCache},
-    source_of_record::SourceOfRecord,
+    source_of_record::{
+        SourceOfRecord,
+        concurrent::{ConcurrencyLimitedSourceOfRecord, JoinedSource},
+    },
     store::{
         Store,
         discrete_files::{
@@ -23,12 +26,294 @@ use cache_browns::{
             DiscreteFileStoreVolatile, JsonDiscreteFileSerializerDeserializer,
         },
         memory::MemoryStore,
-        replacement::lru::LruReplacement,
+        replacement::{lru::LruReplacement, ttl::TtlReplacement},
         tiered::{RippleMode, TieredStore},
     },
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, oneshot};
+
+#[derive(Clone)]
+struct EventWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for EventWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn capture_errors() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<u8>>>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let writer = events.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || EventWriter(writer.clone()))
+        .finish();
+    (tracing::subscriber::set_default(subscriber), events)
+}
+
+#[tokio::test]
+async fn managed_lookups_distinguish_source_errors_from_missing_values() {
+    async fn check<H: Hydrator<Key = i32, Value = Value>>(
+        mut cache: ManagedCache<H>,
+        source: CanonicalSource,
+    ) {
+        source.fails.store(true, Ordering::SeqCst);
+        let Err(CacheLookupFailure::Retrieval(error)) = cache.get(&1).await else {
+            panic!("source failure must not become NotFound");
+        };
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied,
+        );
+        source.fails.store(false, Ordering::SeqCst);
+        source.set(None);
+        assert!(matches!(
+            cache.get(&1).await,
+            Err(CacheLookupFailure::NotFound)
+        ));
+        source.set(Some(12));
+        assert_eq!(
+            cache.get(&1).await.unwrap(),
+            CacheLookupSuccess::Miss(Value(12))
+        );
+        assert_eq!(
+            cache.get(&1).await.unwrap(),
+            CacheLookupSuccess::Hit(Value(12))
+        );
+    }
+
+    let source = CanonicalSource::new(10);
+    check(
+        ManagedCache::new(
+            PullHydrator::new(MemoryStore::new(), source.clone()),
+            InvalidCacheEntryBehavior::ReturnNotValid,
+        ),
+        source,
+    )
+    .await;
+    let source = CanonicalSource::new(10);
+    check(
+        ManagedCache::new(
+            PollingHydrator::new(source.clone(), MemoryStore::new(), Duration::MAX),
+            InvalidCacheEntryBehavior::ReturnNotValid,
+        ),
+        source,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn source_errors_do_not_bypass_the_stale_value_policy() {
+    let (_guard, events) = capture_errors();
+    let mut store = FaultStore::default();
+    store.put(1, Value(10)).await.unwrap();
+    let source = CanonicalSource::new(11);
+    source.fails.store(true, Ordering::SeqCst);
+    let mut strict = ManagedCache::new(
+        PullHydrator::new(store.clone(), source.clone()),
+        InvalidCacheEntryBehavior::ReturnNotValid,
+    );
+    let mut best_effort = ManagedCache::new(
+        PullHydrator::new(store, source),
+        InvalidCacheEntryBehavior::ReturnStale,
+    );
+    assert!(matches!(
+        strict.get(&1).await,
+        Err(CacheLookupFailure::NotValid)
+    ));
+    assert_eq!(
+        best_effort.get(&1).await.unwrap(),
+        CacheLookupSuccess::Stale(Value(10)),
+    );
+    let events = String::from_utf8(events.lock().unwrap().clone()).unwrap();
+    assert!(events.contains("pull.refresh_source"), "{events}");
+    assert!(events.contains("source authorization failed"), "{events}");
+}
+
+#[tokio::test]
+async fn joined_and_limited_sources_share_failures_without_erasing_the_cause() {
+    struct FailingSource(Arc<AtomicUsize>);
+
+    impl SourceOfRecord for FailingSource {
+        type Key = i32;
+        type Value = Value;
+
+        async fn retrieve<Q: Borrow<i32> + Sync>(&self, _key: &Q) -> Option<Value> {
+            None
+        }
+
+        async fn try_retrieve<Q: Borrow<i32> + Sync>(
+            &self,
+            _key: &Q,
+        ) -> CacheBrownsResult<Option<Value>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "shared source failure",
+            )))
+        }
+
+        async fn is_valid(&self, _key: &i32, _value: &Value) -> bool {
+            false
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let source = JoinedSource::new(ConcurrencyLimitedSourceOfRecord::new(
+        FailingSource(calls.clone()),
+        NonZeroUsize::new(1).unwrap(),
+    ));
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(source.try_retrieve(&1), source.try_retrieve(&1))
+    })
+    .await
+    .unwrap();
+    for result in [first, second] {
+        let error = result.unwrap_err();
+        let cause = error
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap();
+        assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(cause.to_string(), "shared source failure");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(source.try_retrieve(&1).await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn nonfatal_persistence_promotion_and_cleanup_failures_emit_diagnostics() {
+    let (_guard, events) = capture_errors();
+    let upper = FaultStore::default();
+    upper.fail_put.store(true, Ordering::SeqCst);
+    let mut pull = ManagedCache::new(
+        PullHydrator::new(upper.clone(), CanonicalSource::new(10)),
+        InvalidCacheEntryBehavior::ReturnNotValid,
+    );
+    assert_eq!(
+        pull.get(&1).await.unwrap(),
+        CacheLookupSuccess::Miss(Value(10))
+    );
+
+    let mut lower = MemoryStore::new();
+    lower.put(1, Value(10)).await.unwrap();
+    let tiers = TieredStore::new(RippleMode::ShortCircuit, upper.clone()).tier(lower);
+    assert_eq!(tiers.try_get(&1).await.unwrap(), Some(Value(10)));
+
+    let polling = PollingHydrator::new(CanonicalSource::new(10), upper, Duration::MAX);
+    assert_eq!(
+        polling.try_get(&1).await.unwrap(),
+        Some(CacheLookupSuccess::Miss(Value(10))),
+    );
+
+    let inner = FaultStore::default();
+    *inner.fail_delete.lock().unwrap() = Some(1);
+    let mut ttl = TtlReplacement::new(Duration::ZERO, inner.clone())
+        .await
+        .unwrap();
+    ttl.put(1, Value(10)).await.unwrap();
+    ttl.put(2, Value(20)).await.unwrap();
+    assert!(ttl.try_get(&1).await.unwrap().is_none());
+    *inner.fail_delete.lock().unwrap() = None;
+    assert!(
+        ttl.purge_expired()
+            .await
+            .into_iter()
+            .all(|result| result.is_ok())
+    );
+
+    let events = String::from_utf8(events.lock().unwrap().clone()).unwrap();
+    for operation in [
+        "pull.persist_miss",
+        "tiered.promote",
+        "polling.persist_miss",
+        "ttl.purge_expired",
+    ] {
+        assert!(events.contains(operation), "missing {operation}: {events}");
+    }
+    assert!(events.contains("injected storage failure"), "{events}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn destructor_cleanup_failures_are_reported_without_panicking() {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+    let (_guard, events) = capture_errors();
+    let directory = tempdir::TempDir::new("reported-drop-failure").unwrap();
+    let mut store = DiscreteFileStoreVolatile::<
+        i32,
+        Value,
+        JsonDiscreteFileSerializerDeserializer<Value>,
+    >::new(directory.path())
+    .unwrap();
+    store.put(1, Value(10)).await.unwrap();
+    let path = fs::read_dir(directory.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .unwrap();
+    drop(store);
+    assert!(directory.path().exists());
+    let events = String::from_utf8(events.lock().unwrap().clone()).unwrap();
+    assert!(events.contains("discrete_files.drop"), "{events}");
+    drop(held);
+}
+
+#[tokio::test]
+async fn fallible_reads_keep_their_cause_through_replacement_and_tier_layers() {
+    let inner = FaultStore::default();
+    let mut ttl = TtlReplacement::new(Duration::from_secs(60), inner.clone())
+        .await
+        .unwrap();
+    ttl.put(1, Value(10)).await.unwrap();
+    let lru = LruReplacement::new(NonZeroUsize::new(2).unwrap(), ttl)
+        .await
+        .unwrap();
+    let tiers = TieredStore::new(RippleMode::ShortCircuit, lru).tier(MemoryStore::new());
+    inner.fail_read.store(true, Ordering::SeqCst);
+    for result in [tiers.try_get(&1).await, tiers.try_peek(&1).await] {
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+            "injected storage failure",
+        );
+    }
+    inner.fail_read.store(false, Ordering::SeqCst);
+    assert_eq!(tiers.try_get(&1).await.unwrap(), Some(Value(10)));
+}
+
+#[tokio::test]
+async fn upper_read_failure_can_still_use_a_healthy_lower_tier() {
+    let (_guard, events) = capture_errors();
+    let upper = FaultStore::default();
+    upper.fail_read.store(true, Ordering::SeqCst);
+    let mut lower = MemoryStore::new();
+    lower.put(1, Value(10)).await.unwrap();
+    let tiers = TieredStore::new(RippleMode::ShortCircuit, upper).tier(lower);
+
+    assert_eq!(tiers.try_peek(&1).await.unwrap(), Some(Value(10)));
+    assert_eq!(tiers.try_get(&1).await.unwrap(), Some(Value(10)));
+    let events = String::from_utf8(events.lock().unwrap().clone()).unwrap();
+    assert!(events.contains("tiered.read"), "{events}");
+    assert!(events.contains("tiered.peek"), "{events}");
+}
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Value(i32);
@@ -43,6 +328,7 @@ impl From<CacheLookupSuccess<Value>> for Value {
 struct FaultStore {
     inner: Arc<tokio::sync::Mutex<MemoryStore<i32, Value>>>,
     fail_put: Arc<AtomicBool>,
+    fail_read: Arc<AtomicBool>,
     fail_update: Arc<AtomicBool>,
     fail_delete: Arc<Mutex<Option<i32>>>,
     updates: Arc<AtomicUsize>,
@@ -63,12 +349,26 @@ impl Store for FaultStore {
         self.inner.lock().await.get(key).await
     }
 
+    async fn try_get<Q: Borrow<i32> + Sync>(&self, key: &Q) -> CacheBrownsResult<Option<Value>> {
+        if self.fail_read.load(Ordering::SeqCst) {
+            return failure();
+        }
+        Ok(self.get(key).await)
+    }
+
     async fn poke<Q: Borrow<i32> + Sync>(&self, key: &Q) {
         self.inner.lock().await.poke(key).await;
     }
 
     async fn peek<Q: Borrow<i32> + Sync>(&self, key: &Q) -> Option<Value> {
         self.inner.lock().await.peek(key).await
+    }
+
+    async fn try_peek<Q: Borrow<i32> + Sync>(&self, key: &Q) -> CacheBrownsResult<Option<Value>> {
+        if self.fail_read.load(Ordering::SeqCst) {
+            return failure();
+        }
+        Ok(self.peek(key).await)
     }
 
     async fn put(&mut self, key: i32, value: Value) -> CacheBrownsResult<()> {
@@ -128,6 +428,7 @@ impl Store for FaultStore {
 struct CanonicalSource {
     current: Arc<Mutex<Option<Value>>>,
     fetches: Arc<AtomicUsize>,
+    fails: Arc<AtomicBool>,
 }
 
 impl CanonicalSource {
@@ -135,6 +436,7 @@ impl CanonicalSource {
         Self {
             current: Arc::new(Mutex::new(Some(Value(value)))),
             fetches: Arc::new(AtomicUsize::new(0)),
+            fails: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -150,6 +452,27 @@ impl SourceOfRecord for CanonicalSource {
     async fn retrieve<Q: Borrow<i32> + Sync>(&self, _key: &Q) -> Option<Value> {
         self.fetches.fetch_add(1, Ordering::SeqCst);
         self.current.lock().unwrap().clone()
+    }
+
+    async fn try_retrieve<Q: Borrow<i32> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Value>> {
+        if self.fails.load(Ordering::SeqCst) {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "source authorization failed",
+            )));
+        }
+        Ok(self.retrieve(key).await)
+    }
+
+    async fn try_retrieve_with_hint<Q: Borrow<i32> + Sync, V: Borrow<Value> + Sync>(
+        &self,
+        key: &Q,
+        _hint: &V,
+    ) -> CacheBrownsResult<Option<Value>> {
+        self.try_retrieve(key).await
     }
 
     async fn is_valid(&self, _key: &i32, value: &Value) -> bool {
@@ -447,6 +770,7 @@ impl SourceOfRecord for ControlledSource {
 
 #[tokio::test]
 async fn failed_poll_update_is_retried_without_exposing_stale_data_as_valid() {
+    let (_guard, events) = capture_errors();
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut store = FaultStore::default();
         store.put(1, Value(10)).await.unwrap();
@@ -489,6 +813,9 @@ async fn failed_poll_update_is_retried_without_exposing_stale_data_as_valid() {
     })
     .await
     .expect("polling recovery did not complete");
+    let events = String::from_utf8(events.lock().unwrap().clone()).unwrap();
+    assert!(events.contains("polling.update"), "{events}");
+    assert!(events.contains("injected storage failure"), "{events}");
 }
 
 #[tokio::test]

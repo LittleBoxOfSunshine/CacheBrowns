@@ -20,6 +20,7 @@ serde_json = { version = "1.0.156", features = ["std"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "sync"] }
 tower-service = "0.3.3"
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 trait-variant = "0.1.3"
 uuid = { version = "1.29.3", features = ["v4"] }
 
@@ -27,3 +28,4 @@ uuid = { version = "1.29.3", features = ["v4"] }
 mockall = "0.15.0"
 tempdir = "0.3.7"
 test-case = "3.4.1"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }

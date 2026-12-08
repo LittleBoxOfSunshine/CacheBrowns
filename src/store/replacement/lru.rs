@@ -303,13 +303,20 @@ where
     type FlushResultIterator = vec::IntoIter<CacheBrownsResult<Self::Key>>;
 
     async fn get<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
-        let value = self.store.get(key).await;
+        crate::legacy_lookup(self.try_get(key).await, "lru.get")
+    }
+
+    async fn try_get<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
+        let value = self.store.try_get(key).await?;
 
         if value.is_some() {
             self.mark_as_most_recent(key);
         }
 
-        value
+        Ok(value)
     }
 
     async fn poke<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) {
@@ -320,7 +327,14 @@ where
     }
 
     async fn peek<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
-        self.store.peek(key).await
+        crate::legacy_lookup(self.try_peek(key).await, "lru.peek")
+    }
+
+    async fn try_peek<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
+        self.store.try_peek(key).await
     }
 
     async fn update(&mut self, key: Self::Key, value: Self::Value) -> CacheBrownsResult<()> {
@@ -336,6 +350,8 @@ where
             self.try_delete_last().await?;
         }
 
+        self.store.put(key.clone(), value).await?;
+
         // Update
         if self.contains(&key).await {
             self.mark_as_most_recent(&key);
@@ -345,7 +361,7 @@ where
             self.add_to_usage_order(key.clone());
         }
 
-        self.store.put(key, value).await
+        Ok(())
     }
 
     async fn delete<Q: Borrow<Self::Key> + Sync>(
@@ -850,6 +866,75 @@ mod tests {
 
         assert!(store.contains(&1).await);
         assert!(!store.contains(&2).await);
+    }
+
+    #[tokio::test]
+    async fn failed_admission_does_not_create_a_ghost_key() {
+        let mut inner = MockStore::new();
+        inner.expect_keys().returning(|| vec![].into_iter());
+        inner
+            .expect_put()
+            .once()
+            .returning(|_, _| Err(Box::new(std::io::Error::other("write failed"))));
+        let mut store =
+            LruReplacement::new(NonZeroUsize::new(2).unwrap(), MockStoreWrapper::new(inner))
+                .await
+                .unwrap();
+
+        assert!(store.put(1, 10).await.is_err());
+        assert!(!store.contains(&1).await);
+        assert_eq!(store.keys().await.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_overwrite_preserves_eviction_order() {
+        let mut inner = MockStore::new();
+        inner.expect_keys().returning(|| vec![&1, &2].into_iter());
+        inner
+            .expect_put()
+            .withf(|key, _| *key == 1)
+            .once()
+            .returning(|_, _| Err(Box::new(std::io::Error::other("overwrite failed"))));
+        inner
+            .expect_put()
+            .withf(|key, _| *key == 3)
+            .once()
+            .returning(|_, _| Ok(()));
+        inner
+            .expect_delete()
+            .withf(|key| *key == 1)
+            .once()
+            .returning(|_| Ok(Some(1)));
+        let mut store =
+            LruReplacement::new(NonZeroUsize::new(2).unwrap(), MockStoreWrapper::new(inner))
+                .await
+                .unwrap();
+
+        assert!(store.put(1, 11).await.is_err());
+        store.put(3, 30).await.unwrap();
+        assert!(!store.contains(&1).await);
+        assert!(store.contains(&2).await);
+        assert!(store.contains(&3).await);
+    }
+
+    #[tokio::test]
+    async fn failed_write_after_eviction_keeps_only_committed_effects() {
+        let mut inner = MockStore::new();
+        inner.expect_keys().returning(|| vec![&1].into_iter());
+        inner.expect_delete().once().returning(|_| Ok(Some(1)));
+        inner
+            .expect_put()
+            .once()
+            .returning(|_, _| Err(Box::new(std::io::Error::other("write failed"))));
+        let mut store =
+            LruReplacement::new(NonZeroUsize::new(1).unwrap(), MockStoreWrapper::new(inner))
+                .await
+                .unwrap();
+
+        assert!(store.put(2, 20).await.is_err());
+        assert!(!store.contains(&1).await);
+        assert!(!store.contains(&2).await);
+        assert_eq!(store.keys().await.count(), 0);
     }
 
     struct FailingMemoryStore {

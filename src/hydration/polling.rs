@@ -81,20 +81,34 @@ where
             }
 
             // Fetch separately to release the lock
-            let peeked_value = shared_inner_state.store.read().await.peek(&key).await;
+            let peeked_value = match shared_inner_state.store.read().await.try_peek(&key).await {
+                Ok(value) => value,
+                Err(error) => {
+                    crate::report_error("polling.peek", error.as_ref());
+                    continue;
+                }
+            };
 
             // If value was deleted since pulling keys, don't issue a superfluous retrieve.
             if let Some(value) = peeked_value {
                 let canonical_value = shared_inner_state
                     .data_source
-                    .retrieve_with_hint(&key, &value);
+                    .try_retrieve_with_hint(&key, &value);
 
-                if let Some(v) = canonical_value.await.as_ref() {
+                let canonical_value = match canonical_value.await {
+                    Ok(value) => value,
+                    Err(error) => {
+                        crate::report_error("polling.source", error.as_ref());
+                        continue;
+                    }
+                };
+                if let Some(v) = canonical_value.as_ref() {
                     let mut store_handle = shared_inner_state.store.write().await;
 
-                    // TODO: During telemetry pass, consider making this not silent
                     // Respect delete if delete occurred during retrieval
-                    let _ = store_handle.update(key, v.clone()).await;
+                    if let Err(error) = store_handle.update(key, v.clone()).await {
+                        crate::report_error("polling.update", error.as_ref());
+                    }
                 }
             }
         }
@@ -113,26 +127,44 @@ where
     type FlushResultIterator = S::FlushResultIterator;
 
     async fn get<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<CacheLookupSuccess<Value>> {
-        let read_lock = self.shared_inner_state.store.read().await;
-        let value = read_lock.get(key).await;
+        crate::legacy_lookup(self.try_get(key).await, "polling.get")
+    }
 
-        match value {
+    async fn try_get<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<CacheLookupSuccess<Value>>> {
+        let read_lock = self.shared_inner_state.store.read().await;
+        let value = match read_lock.try_get(key).await {
+            Ok(value) => value,
+            Err(error) => {
+                crate::report_error("polling.read", error.as_ref());
+                None
+            }
+        };
+
+        Ok(match value {
             None => {
                 drop(read_lock);
-                match self.shared_inner_state.data_source.retrieve(key).await.map(
-                    |value: Self::Value| async {
-                        // TODO: During telemetry pass, consider making this not silent
-                        let _ = self
+                match self
+                    .shared_inner_state
+                    .data_source
+                    .try_retrieve(key)
+                    .await?
+                    .map(|value: Self::Value| async {
+                        if let Err(error) = self
                             .shared_inner_state
                             .store
                             .write()
                             .await
                             .put(key.borrow().clone(), value.clone())
-                            .await;
+                            .await
+                        {
+                            crate::report_error("polling.persist_miss", error.as_ref());
+                        }
                         // TODO: Option to spawn as background
                         CacheLookupSuccess::new(StoreResult::NotFound, true, value)
-                    },
-                ) {
+                    }) {
                     Some(fut) => Some(fut.await),
                     None => None,
                 }
@@ -151,7 +183,7 @@ where
                 false,
                 value,
             )),
-        }
+        })
     }
 
     async fn flush(&self) -> Self::FlushResultIterator {
@@ -577,7 +609,7 @@ mod tests {
             vec![
                 Ok(1),
                 Err(Box::new(std::io::Error::other("delete failed"))
-                    as Box<dyn std::error::Error + Send>),
+                    as Box<dyn std::error::Error + Send + Sync>),
                 Ok(3),
             ]
             .into_iter()

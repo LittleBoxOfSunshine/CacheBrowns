@@ -1,11 +1,11 @@
 use std::{
     borrow::Borrow,
-    collections::{HashMap, hash_map::Drain},
+    collections::HashMap,
     fmt::Debug,
     fs,
     fs::File,
     hash::Hash,
-    io::{BufReader, BufWriter, Error, ErrorKind},
+    io::{BufReader, BufWriter, Error, ErrorKind, Write},
     path::{Path, PathBuf},
     vec,
 };
@@ -26,6 +26,9 @@ use crate::{CacheBrownsResult, store::Store};
 /// deserialized are omitted from the index, and their paths are returned to the caller. Their files
 /// are not deleted. Directory creation or enumeration failures abort construction: an incomplete
 /// scan could hide existing keys and allow later writes to create duplicate records.
+///
+/// Failed deletions retain their index entries for a later retry; already missing files count as
+/// successfully deleted. Flush attempts every indexed key even when some deletions fail.
 ///
 /// Before using, *strongly consider* using [`DiscreteFileStoreVolatile`] instead. Do you really
 /// *need* this cache to rehydrate without hitting the source of record? Is the cost high when weighed
@@ -85,15 +88,30 @@ where
         for path in read_dir(store.cache_directory.as_path())? {
             let path = path?;
 
-            if let Some(record) = get::<Serde, Record<Key, Value>>(&path) {
-                if store.index.insert(record.key.clone(), path).is_some() {
-                    return Err(Error::new(
-                        ErrorKind::InvalidData,
-                        format!("Duplicate key {:?}", record.key),
-                    ));
+            match read_record::<Serde, Record<Key, Value>>(&path) {
+                Ok(Some(record)) => {
+                    if store.index.insert(record.key.clone(), path).is_some() {
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            format!("Duplicate key {:?}", record.key),
+                        ));
+                    }
                 }
-            } else {
-                failures.push(path);
+                result => {
+                    let error = match result {
+                        Err(error) => error,
+                        Ok(None) => Box::new(Error::new(
+                            ErrorKind::NotFound,
+                            "record disappeared during recovery",
+                        )),
+                        Ok(Some(_)) => unreachable!(),
+                    };
+                    crate::report_error(
+                        &format!("discrete_files.recover {}", path.display()),
+                        error.as_ref(),
+                    );
+                    failures.push(path);
+                }
             }
         }
 
@@ -113,17 +131,25 @@ where
     type FlushResultIterator = vec::IntoIter<CacheBrownsResult<Key>>;
 
     async fn get<Q: Borrow<Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
-        self.peek(key).await
+        crate::legacy_lookup(self.try_get(key).await, "discrete_files.get")
+    }
+
+    async fn try_get<Q: Borrow<Key> + Sync>(&self, key: &Q) -> CacheBrownsResult<Option<Value>> {
+        self.try_peek(key).await
     }
 
     async fn poke<Q: Borrow<Self::Key> + Sync>(&self, _key: &Q) {}
 
     async fn peek<Q: Borrow<Key> + Sync>(&self, key: &Q) -> Option<Value> {
+        crate::legacy_lookup(self.try_peek(key).await, "discrete_files.peek")
+    }
+
+    async fn try_peek<Q: Borrow<Key> + Sync>(&self, key: &Q) -> CacheBrownsResult<Option<Value>> {
         if let Some(path) = self.index.get(key.borrow()) {
-            return Some(get::<Serde, Record<Key, Value>>(path)?.value);
+            return Ok(read_record::<Serde, Record<Key, Value>>(path)?.map(|record| record.value));
         }
 
-        None
+        Ok(None)
     }
 
     async fn put(&mut self, key: Self::Key, value: Self::Value) -> CacheBrownsResult<()> {
@@ -157,7 +183,7 @@ where
     }
 
     async fn flush(&mut self) -> Self::FlushResultIterator {
-        flush::<Key>(self.index.drain())
+        flush::<Key>(&mut self.index)
     }
 
     // noinspection DuplicatedCode
@@ -175,10 +201,13 @@ where
 /// post-startup may lead to undefined behavior. The volatile variant attempts to clear the target
 /// directory when it is created, which is a fallible operation.
 ///
-/// [`DiscreteFileStoreVolatile`] will also purge files when it is dropped. The purge during
-/// construction is done handle orphaned data from a previous unexpected exit.
+/// [`DiscreteFileStoreVolatile`] also purges files when dropped, reporting failures on a best-effort
+/// basis. Use [`Self::clear`] to handle cleanup errors explicitly. The purge during construction
+/// handles orphaned data from a previous unexpected exit.
 ///
 /// An index of key to path mappings is held in memory.
+/// Failed deletions retain their index entries for a later retry; already missing files count as
+/// successfully deleted. Flush attempts every indexed key even when some deletions fail.
 ///
 /// This variant is generally preferred over [`DiscreteFileStoreNonVolatile`] as it is easier to
 /// work with and safer during executable lifecycle events, upgrades, and downgrades. By definition,
@@ -207,7 +236,7 @@ where
     /// If the target directory does not exist, it will be automatically created.
     pub fn new<P: Into<PathBuf>>(cache_directory: P) -> Result<Self, Error> {
         let cache_directory = cache_directory.into();
-        fs::remove_dir_all(cache_directory.as_path())?;
+        remove_directory(cache_directory.as_path())?;
         fs::create_dir_all(cache_directory.as_path())?;
 
         Ok(Self {
@@ -216,6 +245,18 @@ where
             phantom_serde: Default::default(),
             phantom_value: Default::default(),
         })
+    }
+
+    /// Removes all files, then recreates the empty cache directory for continued use.
+    ///
+    /// If removal fails, the index is retained so cleanup can be retried. Directory removal may
+    /// partially succeed; reads of files already removed return `Ok(None)`. If recreation fails,
+    /// the index is empty and the error is returned; calling `clear` again retries recreation.
+    pub fn clear(&mut self) -> CacheBrownsResult<()> {
+        remove_directory(&self.cache_directory)?;
+        self.index.clear();
+        fs::create_dir_all(&self.cache_directory)?;
+        Ok(())
     }
 }
 
@@ -226,8 +267,9 @@ where
     Serde: DiscreteFileSerializerDeserializer<Value>,
 {
     fn drop(&mut self) {
-        // Best-effort. Any errors can be address by the attempt made on next construction.
-        let _ = fs::remove_dir_all(self.cache_directory.as_path());
+        if let Err(error) = remove_directory(self.cache_directory.as_path()) {
+            crate::report_error("discrete_files.drop", &error);
+        }
     }
 }
 
@@ -243,17 +285,25 @@ where
     type FlushResultIterator = vec::IntoIter<CacheBrownsResult<Key>>;
 
     async fn get<Q: Borrow<Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
-        self.peek(key).await
+        crate::legacy_lookup(self.try_get(key).await, "discrete_files.get")
+    }
+
+    async fn try_get<Q: Borrow<Key> + Sync>(&self, key: &Q) -> CacheBrownsResult<Option<Value>> {
+        self.try_peek(key).await
     }
 
     async fn poke<Q: Borrow<Self::Key> + Sync>(&self, _key: &Q) {}
 
     async fn peek<Q: Borrow<Key> + Sync>(&self, key: &Q) -> Option<Value> {
+        crate::legacy_lookup(self.try_peek(key).await, "discrete_files.peek")
+    }
+
+    async fn try_peek<Q: Borrow<Key> + Sync>(&self, key: &Q) -> CacheBrownsResult<Option<Value>> {
         if let Some(path) = self.index.get(key.borrow()) {
-            return get::<Serde, Value>(path);
+            return read_record::<Serde, Value>(path);
         }
 
-        None
+        Ok(None)
     }
 
     async fn put(&mut self, key: Self::Key, value: Self::Value) -> CacheBrownsResult<()> {
@@ -280,18 +330,11 @@ where
         &mut self,
         key: &Q,
     ) -> CacheBrownsResult<Option<(Self::Key, Self::Value)>> {
-        // let record =
         take::<Serde, Key, Value>(&mut self.index, key.borrow())
-        //?;
-
-        // match record {
-        //     None => Ok(None),
-        //     Some(record) => Ok(Some((record.0, Cow::Owned(record.1))))
-        // }
     }
 
     async fn flush(&mut self) -> Self::FlushResultIterator {
-        flush::<Key>(self.index.drain())
+        flush::<Key>(&mut self.index)
     }
 
     async fn keys(&self) -> Self::KeyIterator {
@@ -303,17 +346,17 @@ where
     }
 }
 
-// Shared implementation of get
-fn get<Serde, Value>(path: &PathBuf) -> Option<Value>
+// Shared implementation of fallible reads.
+fn read_record<Serde, Value>(path: &Path) -> CacheBrownsResult<Option<Value>>
 where
     Value: Clone + Serialize + for<'a> Deserialize<'a>,
     Serde: DiscreteFileSerializerDeserializer<Value> + Send,
 {
-    if let Ok(file) = File::open(path) {
-        return Serde::deserialize(BufReader::new(file));
+    match File::open(path) {
+        Ok(file) => Serde::deserialize_result(BufReader::new(file)).map(Some),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Box::new(error)),
     }
-
-    None
 }
 
 // Shared implementation of put
@@ -333,10 +376,9 @@ fn delete<Key>(index: &mut HashMap<Key, PathBuf>, key: &Key) -> CacheBrownsResul
 where
     Key: Eq + Hash,
 {
-    if let Some((key, path)) = index.remove_entry(key) {
-        fs::remove_file(path)
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + 'static>)?;
-        return Ok(Some(key));
+    if let Some(path) = index.get(key) {
+        remove_file(path)?;
+        return Ok(index.remove_entry(key).map(|(key, _)| key));
     }
 
     Ok(None)
@@ -353,7 +395,7 @@ where
 {
     // Checking index an extra time is way faster than going to disk.
     if let Some(path) = index.get(key)
-        && let Some(value) = get::<Serde, Value>(path)
+        && let Some(value) = read_record::<Serde, Value>(path)?
         && let Some(key) = delete(index, key)?
     {
         return Ok(Some((key, value)));
@@ -363,16 +405,29 @@ where
 }
 
 // Shared implementation of flush
-fn flush<Key>(records: Drain<'_, Key, PathBuf>) -> vec::IntoIter<CacheBrownsResult<Key>> {
-    records
-        .into_iter()
-        .map(|(k, path)| {
-            fs::remove_file(path)
-                .map(|_| k)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + 'static>)
-        })
+fn flush<Key>(index: &mut HashMap<Key, PathBuf>) -> vec::IntoIter<CacheBrownsResult<Key>>
+where
+    Key: Clone + Eq + Hash,
+{
+    let keys = index.keys().cloned().collect_vec();
+    keys.into_iter()
+        .map(|key| delete(index, &key).map(|_| key))
         .collect_vec()
         .into_iter()
+}
+
+fn remove_file(path: &Path) -> Result<(), Error> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn remove_directory(path: &Path) -> Result<(), Error> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 // Shared implementation, sub-step of put operations.
@@ -415,14 +470,23 @@ pub trait DiscreteFileSerializerDeserializer<Value>
 where
     for<'a> Value: Serialize + Deserialize<'a>,
 {
+    /// Writes and explicitly flushes the buffer before reporting success. This does not require
+    /// syncing the file to durable storage.
     fn serialize(buffered_writer: BufWriter<File>, value: &Value) -> CacheBrownsResult<()>;
 
     fn deserialize(buffered_reader: BufReader<File>) -> Option<Value>;
-}
 
-// TODO: dyn Error needs to propagate through maybe? Or at least a logging call back?
-// This process will determine the outcome of the old todo off is this too laborious since the
-// trait functions are infallible or yes/no
+    /// Deserializes a value without discarding errors. Legacy implementations that only provide
+    /// `deserialize` remain compatible, but can only report a generic invalid-data error.
+    fn deserialize_result(buffered_reader: BufReader<File>) -> CacheBrownsResult<Value> {
+        Self::deserialize(buffered_reader).ok_or_else(|| {
+            Box::new(Error::new(
+                ErrorKind::InvalidData,
+                "record deserialization failed",
+            )) as Box<dyn std::error::Error + Send + Sync>
+        })
+    }
+}
 
 /// Implements serde
 pub struct JsonDiscreteFileSerializerDeserializer<Value>
@@ -437,13 +501,21 @@ impl<Value> DiscreteFileSerializerDeserializer<Value>
 where
     for<'a> Value: Serialize + Deserialize<'a>,
 {
-    fn serialize(buffered_writer: BufWriter<File>, value: &Value) -> CacheBrownsResult<()> {
-        serde_json::to_writer(buffered_writer, &value)
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + 'static>)
+    fn serialize(mut buffered_writer: BufWriter<File>, value: &Value) -> CacheBrownsResult<()> {
+        serde_json::to_writer(&mut buffered_writer, value)?;
+        buffered_writer.flush()?;
+        Ok(())
     }
 
     fn deserialize(buffered_reader: BufReader<File>) -> Option<Value> {
-        serde_json::from_reader(buffered_reader).ok()
+        crate::legacy_lookup(
+            Self::deserialize_result(buffered_reader).map(Some),
+            "discrete_files.json.deserialize",
+        )
+    }
+
+    fn deserialize_result(buffered_reader: BufReader<File>) -> CacheBrownsResult<Value> {
+        Ok(serde_json::from_reader(buffered_reader)?)
     }
 }
 
@@ -465,13 +537,23 @@ where
             value,
             &mut buffered_writer,
             bincode::config::standard(),
-        )
-        .map(|_| ())
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + 'static>)
+        )?;
+        buffered_writer.flush()?;
+        Ok(())
     }
 
-    fn deserialize(mut buffered_reader: BufReader<File>) -> Option<Value> {
-        bincode::serde::decode_from_std_read(&mut buffered_reader, bincode::config::standard()).ok()
+    fn deserialize(buffered_reader: BufReader<File>) -> Option<Value> {
+        crate::legacy_lookup(
+            Self::deserialize_result(buffered_reader).map(Some),
+            "discrete_files.bincode.deserialize",
+        )
+    }
+
+    fn deserialize_result(mut buffered_reader: BufReader<File>) -> CacheBrownsResult<Value> {
+        Ok(bincode::serde::decode_from_std_read(
+            &mut buffered_reader,
+            bincode::config::standard(),
+        )?)
     }
 }
 
@@ -1028,6 +1110,223 @@ mod tests {
 }
 
 #[cfg(test)]
+mod error_handling_tests {
+    use super::*;
+
+    #[test]
+    fn small_serializations_propagate_buffer_flush_failures() {
+        let directory = tempdir::TempDir::new_in(".", "cache-write-errors").unwrap();
+        let path = directory.path().join("read-only");
+        fs::write(&path, []).unwrap();
+
+        let json = JsonDiscreteFileSerializerDeserializer::serialize(
+            BufWriter::new(File::open(&path).unwrap()),
+            &42_u32,
+        )
+        .unwrap_err();
+        assert!(json.downcast_ref::<Error>().is_some());
+
+        let bincode = BincodeDiscreteFileSerializerDeserializer::serialize(
+            BufWriter::new(File::open(&path).unwrap()),
+            &42_u32,
+        )
+        .unwrap_err();
+        assert!(bincode.downcast_ref::<Error>().is_some());
+        assert!(fs::read(path).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fallible_reads_distinguish_absence_and_preserve_decode_errors() {
+        let directory = tempdir::TempDir::new_in(".", "cache-read-errors").unwrap();
+        let mut json =
+            DiscreteFileStoreVolatileJson::<u32, u32>::new(directory.path().join("json")).unwrap();
+        assert_eq!(json.try_get(&1).await.unwrap(), None);
+        json.put(1, 42).await.unwrap();
+        let path = json.index[&1].clone();
+        fs::write(&path, b"not-json").unwrap();
+        assert!(
+            json.try_get(&1)
+                .await
+                .unwrap_err()
+                .is::<serde_json::Error>()
+        );
+        assert!(
+            json.try_peek(&1)
+                .await
+                .unwrap_err()
+                .is::<serde_json::Error>()
+        );
+        assert_eq!(json.get(&1).await, None);
+        assert_eq!(json.peek(&1).await, None);
+        assert!(json.take(&1).await.unwrap_err().is::<serde_json::Error>());
+        assert!(json.contains(&1).await);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(json.try_get(&1).await.unwrap(), None);
+        assert_eq!(json.try_peek(&1).await.unwrap(), None);
+        assert_eq!(json.delete(&1).await.unwrap(), Some(1));
+        assert!(!json.contains(&1).await);
+
+        let (mut binary, _) = DiscreteFileStoreNonVolatileBincode::<u32, Record<u32, u32>>::new(
+            directory.path().join("binary"),
+        )
+        .unwrap();
+        binary.put(1, 42).await.unwrap();
+        let path = binary.index[&1].clone();
+        fs::write(&path, []).unwrap();
+        assert!(
+            binary
+                .try_get(&1)
+                .await
+                .unwrap_err()
+                .is::<bincode::error::DecodeError>()
+        );
+        assert!(
+            binary
+                .try_peek(&1)
+                .await
+                .unwrap_err()
+                .is::<bincode::error::DecodeError>()
+        );
+        assert_eq!(binary.get(&1).await, None);
+        assert_eq!(binary.peek(&1).await, None);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(binary.try_get(&1).await.unwrap(), None);
+        assert_eq!(binary.try_peek(&1).await.unwrap(), None);
+        assert_eq!(
+            binary.flush().await.map(Result::unwrap).collect_vec(),
+            vec![1]
+        );
+        assert!(!binary.contains(&1).await);
+    }
+
+    #[test]
+    fn legacy_serializer_gets_fallible_adapter() {
+        struct Legacy;
+
+        impl DiscreteFileSerializerDeserializer<u32> for Legacy {
+            fn serialize(_: BufWriter<File>, _: &u32) -> CacheBrownsResult<()> {
+                Ok(())
+            }
+
+            fn deserialize(_: BufReader<File>) -> Option<u32> {
+                None
+            }
+        }
+
+        let directory = tempdir::TempDir::new_in(".", "cache-legacy-serde").unwrap();
+        let path = directory.path().join("record");
+        fs::write(&path, []).unwrap();
+        let error =
+            Legacy::deserialize_result(BufReader::new(File::open(path).unwrap())).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Error>().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[tokio::test]
+    async fn volatile_clear_handles_missing_directory_and_remains_usable() {
+        let directory = tempdir::TempDir::new_in(".", "cache-clear").unwrap();
+        let path = directory.path().join("new-directory");
+        let mut store = DiscreteFileStoreVolatileJson::<u32, u32>::new(&path).unwrap();
+        store.put(1, 42).await.unwrap();
+        store.clear().unwrap();
+        assert!(!store.contains(&1).await);
+        assert!(path.is_dir());
+        store.put(2, 43).await.unwrap();
+        fs::remove_dir_all(&path).unwrap();
+        store.clear().unwrap();
+        assert_eq!(store.keys().await.count(), 0);
+        store.put(3, 44).await.unwrap();
+        assert_eq!(store.try_get(&3).await.unwrap(), Some(44));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn denied_deletions_retain_paths_and_flush_attempts_every_key() {
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+        let directory = tempdir::TempDir::new_in(".", "cache-delete-retry").unwrap();
+        let (mut store, _) =
+            DiscreteFileStoreNonVolatileJson::<u32, Record<u32, u32>>::new(directory.path())
+                .unwrap();
+        store.put(1, 10).await.unwrap();
+        store.put(2, 20).await.unwrap();
+        store.put(3, 30).await.unwrap();
+        let path = store.index[&1].clone();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let error = store.delete(&1).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Error>().unwrap().raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(store.index.get(&1), Some(&path));
+        assert!(store.try_get(&1).await.unwrap_err().is::<Error>());
+        assert!(store.try_peek(&1).await.unwrap_err().is::<Error>());
+        fs::remove_file(&store.index[&3]).unwrap();
+        let results = store.flush().await.collect_vec();
+        assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
+        let removed = results
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(removed, std::collections::BTreeSet::from([2, 3]));
+        assert_eq!(store.index.get(&1), Some(&path));
+        assert!(path.exists());
+        drop(held);
+        assert_eq!(
+            store.flush().await.map(Result::unwrap).collect_vec(),
+            vec![1]
+        );
+        assert!(!path.exists());
+
+        store.put(4, 40).await.unwrap();
+        let path = store.index[&4].clone();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(store.delete(&4).await.is_err());
+        drop(held);
+        assert_eq!(store.delete(&4).await.unwrap(), Some(4));
+        assert!(!path.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn volatile_clear_preserves_index_on_denial_and_can_retry() {
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+        let directory = tempdir::TempDir::new_in(".", "cache-clear-retry").unwrap();
+        let mut store = DiscreteFileStoreVolatileJson::<u32, u32>::new(directory.path()).unwrap();
+        store.put(1, 10).await.unwrap();
+        let path = store.index[&1].clone();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let error = DiscreteFileStoreVolatileJson::<u32, u32>::new(directory.path())
+            .err()
+            .expect("initial cleanup must propagate sharing violations");
+        assert_eq!(error.raw_os_error(), Some(32));
+        assert!(store.clear().unwrap_err().is::<Error>());
+        assert_eq!(store.index.get(&1), Some(&path));
+        drop(held);
+        store.clear().unwrap();
+        assert_eq!(store.keys().await.count(), 0);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+        store.put(2, 20).await.unwrap();
+        assert_eq!(store.try_get(&2).await.unwrap(), Some(20));
+    }
+}
+
+#[cfg(test)]
 mod recovery_tests {
     use std::sync::{
         Arc, Mutex,
@@ -1193,7 +1492,7 @@ mod recovery_tests {
             .open(&path)
             .unwrap();
         assert!(store.delete(&1).await.is_err());
-        assert!(!store.contains(&1).await);
+        assert!(store.contains(&1).await);
         drop(store);
 
         let source = Source::new();

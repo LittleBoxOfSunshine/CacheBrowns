@@ -148,10 +148,17 @@ where
     type FlushResultIterator = vec::IntoIter<CacheBrownsResult<Self::Key>>;
 
     async fn get<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
+        crate::legacy_lookup(self.try_get(key).await, "ttl.get")
+    }
+
+    async fn try_get<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
         if self.is_live(key.borrow()) {
-            self.store.get(key).await
+            self.store.try_get(key).await
         } else {
-            None
+            Ok(None)
         }
     }
 
@@ -162,10 +169,17 @@ where
     }
 
     async fn peek<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
+        crate::legacy_lookup(self.try_peek(key).await, "ttl.peek")
+    }
+
+    async fn try_peek<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
         if self.is_live(key.borrow()) {
-            self.store.peek(key).await
+            self.store.try_peek(key).await
         } else {
-            None
+            Ok(None)
         }
     }
 
@@ -182,7 +196,11 @@ where
 
     async fn put(&mut self, key: Self::Key, value: Self::Value) -> CacheBrownsResult<()> {
         // Expired entries are never served, so failing to reclaim them must not fail the write.
-        let _ = self.purge_expired().await;
+        for result in self.purge_expired().await {
+            if let Err(error) = result {
+                crate::report_error("ttl.purge_expired", error.as_ref());
+            }
+        }
 
         self.store.put(key.clone(), value).await?;
         self.track(key);
@@ -316,7 +334,7 @@ mod tests {
         mock
     }
 
-    fn failure() -> Box<dyn std::error::Error + Send> {
+    fn failure() -> Box<dyn std::error::Error + Send + Sync> {
         Box::new(std::io::Error::other("store failure"))
     }
 
