@@ -2,9 +2,9 @@ pub mod concurrent;
 pub mod http;
 pub mod pub_sub;
 
-pub use concurrent::JoinedSource;
-
 use std::{borrow::Borrow, future::Future};
+
+pub use concurrent::JoinedSource;
 
 /// The [`SourceOfRecord`] represents the real location of the data and the semantics of when it is
 /// considered valid or invalid. It is the "source of truth" for the cache to fetch accurate state

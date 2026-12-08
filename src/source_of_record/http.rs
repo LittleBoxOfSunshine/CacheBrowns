@@ -187,9 +187,11 @@ impl<T> HttpRecord<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::{collections::VecDeque, sync::Mutex};
+
     use test_case::test_case;
+
+    use super::*;
 
     type FetchResult = (Response<()>, Option<String>);
 

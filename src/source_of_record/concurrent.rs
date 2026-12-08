@@ -4,7 +4,6 @@
 //! policy lives. They compose. Put [`JoinedSource`] outermost so that callers waiting
 //! on a shared call don't hold a [`ConcurrencyLimitedSourceOfRecord`] permit.
 
-use crate::source_of_record::SourceOfRecord;
 use std::{
     borrow::Borrow,
     collections::HashMap,
@@ -14,7 +13,10 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, Weak},
 };
+
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+
+use crate::source_of_record::SourceOfRecord;
 
 enum Flight<'a, V> {
     Pending(Pin<Box<dyn Future<Output = Option<V>> + Send + Sync + 'a>>),
@@ -212,9 +214,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
     use tokio::{sync::Notify, task::yield_now};
+
+    use super::*;
 
     #[derive(Default)]
     struct Gate {

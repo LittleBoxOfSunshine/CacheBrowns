@@ -1,5 +1,3 @@
-use crate::{CacheBrownsResult, store::Store};
-use itertools::Itertools;
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, HashMap},
@@ -7,6 +5,10 @@ use std::{
     time::{Duration, Instant},
     vec,
 };
+
+use itertools::Itertools;
+
+use crate::{CacheBrownsResult, store::Store};
 
 type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
 
@@ -240,6 +242,17 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering::SeqCst},
+        },
+        time::{Duration, Instant},
+    };
+
+    use itertools::Itertools;
+    use mockall::{Sequence, predicate::eq};
+
     use crate::{
         CacheBrownsResult,
         hydration::{CacheLookupSuccess, Hydrator, pull::PullHydrator},
@@ -250,15 +263,6 @@ mod tests {
             replacement::ttl::TtlReplacement,
             test_helpers::{MockStore, MockStoreWrapper},
         },
-    };
-    use itertools::Itertools;
-    use mockall::{Sequence, predicate::eq};
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicU64, Ordering::SeqCst},
-        },
-        time::{Duration, Instant},
     };
 
     const TTL: Duration = Duration::from_millis(100);
