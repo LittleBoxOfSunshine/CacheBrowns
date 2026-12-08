@@ -888,3 +888,214 @@ mod tests {
         Ok((factory(dir.path().to_path_buf())?, dir))
     }
 }
+
+#[cfg(test)]
+mod recovery_tests {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    use super::*;
+    use crate::{
+        hydration::{CacheLookupSuccess, pull::PullHydrator},
+        managed_cache::{CacheLookupFailure, InvalidCacheEntryBehavior, ManagedCache},
+        source_of_record::SourceOfRecord,
+    };
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Value(i32);
+
+    impl From<CacheLookupSuccess<Value>> for Value {
+        fn from(value: CacheLookupSuccess<Value>) -> Self {
+            value.into_inner()
+        }
+    }
+
+    #[derive(Clone)]
+    struct Source {
+        values: Arc<Mutex<HashMap<i32, Value>>>,
+        available: Arc<AtomicBool>,
+        fetches: Arc<AtomicUsize>,
+    }
+
+    impl Source {
+        fn new() -> Self {
+            Self {
+                values: Arc::new(Mutex::new(HashMap::from([(1, Value(10)), (2, Value(20))]))),
+                available: Arc::new(AtomicBool::new(true)),
+                fetches: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl SourceOfRecord for Source {
+        type Key = i32;
+        type Value = Value;
+
+        async fn retrieve<Q: Borrow<i32> + Sync>(&self, key: &Q) -> Option<Value> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            self.available
+                .load(Ordering::SeqCst)
+                .then(|| self.values.lock().unwrap().get(key.borrow()).cloned())
+                .flatten()
+        }
+
+        async fn is_valid(&self, key: &i32, value: &Value) -> bool {
+            self.values.lock().unwrap().get(key) == Some(value)
+        }
+    }
+
+    type Disk<Serde> = DiscreteFileStoreNonVolatile<i32, Record<i32, Value>, Serde>;
+
+    fn reopen<Serde>(path: &Path) -> (Disk<Serde>, Vec<PathBuf>)
+    where
+        Serde: DiscreteFileSerializerDeserializer<Record<i32, Value>> + Send,
+    {
+        let (store, failures) = Disk::<Serde>::new(path).unwrap();
+        (store, failures.collect())
+    }
+
+    #[tokio::test]
+    async fn json_restart_drops_corruption_and_revalidates_surviving_records() {
+        restart_recovery::<JsonDiscreteFileSerializerDeserializer<Record<i32, Value>>>().await;
+    }
+
+    #[tokio::test]
+    async fn bincode_restart_drops_corruption_and_revalidates_surviving_records() {
+        restart_recovery::<BincodeDiscreteFileSerializerDeserializer<Record<i32, Value>>>().await;
+    }
+
+    async fn restart_recovery<Serde>()
+    where
+        Serde: DiscreteFileSerializerDeserializer<Record<i32, Value>> + Send + Sync,
+    {
+        let directory = tempdir::TempDir::new_in(".", "cache-restart-recovery").unwrap();
+        let (mut store, failures) = reopen::<Serde>(directory.path());
+        assert!(failures.is_empty());
+        store.put(1, Value(10)).await.unwrap();
+        store.put(2, Value(20)).await.unwrap();
+        let corrupt_path = store.index.get(&2).unwrap().clone();
+        drop(store);
+        fs::write(&corrupt_path, []).unwrap();
+
+        let source = Source::new();
+        source.available.store(false, Ordering::SeqCst);
+        let (store, failures) = reopen::<Serde>(directory.path());
+        assert_eq!(failures, vec![corrupt_path.clone()]);
+        let mut cache = ManagedCache::new(
+            PullHydrator::new(store, source.clone()),
+            InvalidCacheEntryBehavior::ReturnNotValid,
+        );
+        assert_eq!(
+            cache.get(&1).await.unwrap(),
+            CacheLookupSuccess::Hit(Value(10))
+        );
+        assert_eq!(source.fetches.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            cache.get(&2).await,
+            Err(CacheLookupFailure::NotFound)
+        ));
+        source.available.store(true, Ordering::SeqCst);
+        assert_eq!(
+            cache.get(&2).await.unwrap(),
+            CacheLookupSuccess::Miss(Value(20))
+        );
+
+        source.values.lock().unwrap().insert(1, Value(11));
+        source.available.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            cache.get(&1).await,
+            Err(CacheLookupFailure::NotValid)
+        ));
+        source.available.store(true, Ordering::SeqCst);
+        assert_eq!(
+            cache.get(&1).await.unwrap(),
+            CacheLookupSuccess::Refresh(Value(11))
+        );
+        drop(cache);
+
+        let (store, failures) = reopen::<Serde>(directory.path());
+        assert_eq!(failures, vec![corrupt_path.clone()]);
+        fs::remove_file(corrupt_path).unwrap();
+        source.available.store(false, Ordering::SeqCst);
+        let fetches = source.fetches.load(Ordering::SeqCst);
+        let mut cache = ManagedCache::new(
+            PullHydrator::new(store, source.clone()),
+            InvalidCacheEntryBehavior::ReturnNotValid,
+        );
+        assert_eq!(
+            cache.get(&1).await.unwrap(),
+            CacheLookupSuccess::Hit(Value(11))
+        );
+        assert_eq!(
+            cache.get(&2).await.unwrap(),
+            CacheLookupSuccess::Hit(Value(20))
+        );
+        assert_eq!(source.fetches.load(Ordering::SeqCst), fetches);
+        drop(cache);
+        let (_store, failures) = reopen::<Serde>(directory.path());
+        assert!(failures.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn failed_physical_delete_and_locked_rehydration_remain_validated() {
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+        let directory = tempdir::TempDir::new_in(".", "cache-delete-restart").unwrap();
+        let (mut store, failures) =
+            reopen::<JsonDiscreteFileSerializerDeserializer<Record<i32, Value>>>(directory.path());
+        assert!(failures.is_empty());
+        store.put(1, Value(10)).await.unwrap();
+        let path = store.index.get(&1).unwrap().clone();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(store.delete(&1).await.is_err());
+        assert!(!store.contains(&1).await);
+        drop(store);
+
+        let source = Source::new();
+        source.values.lock().unwrap().insert(1, Value(11));
+        source.available.store(false, Ordering::SeqCst);
+        let (store, failures) =
+            reopen::<JsonDiscreteFileSerializerDeserializer<Record<i32, Value>>>(directory.path());
+        assert_eq!(failures, vec![path]);
+        let mut cache = ManagedCache::new(
+            PullHydrator::new(store, source.clone()),
+            InvalidCacheEntryBehavior::ReturnNotValid,
+        );
+        assert!(matches!(
+            cache.get(&1).await,
+            Err(CacheLookupFailure::NotFound)
+        ));
+        drop(cache);
+        drop(held);
+
+        let (store, failures) =
+            reopen::<JsonDiscreteFileSerializerDeserializer<Record<i32, Value>>>(directory.path());
+        assert!(failures.is_empty());
+        let mut cache = ManagedCache::new(
+            PullHydrator::new(store, source.clone()),
+            InvalidCacheEntryBehavior::ReturnNotValid,
+        );
+        assert!(matches!(
+            cache.get(&1).await,
+            Err(CacheLookupFailure::NotValid)
+        ));
+        source.available.store(true, Ordering::SeqCst);
+        assert_eq!(
+            cache.get(&1).await.unwrap(),
+            CacheLookupSuccess::Refresh(Value(11))
+        );
+        cache.stop_tracking(&1).await.unwrap();
+        drop(cache);
+        let (store, failures) =
+            reopen::<JsonDiscreteFileSerializerDeserializer<Record<i32, Value>>>(directory.path());
+        assert!(failures.is_empty());
+        assert_eq!(store.keys().await.count(), 0);
+    }
+}

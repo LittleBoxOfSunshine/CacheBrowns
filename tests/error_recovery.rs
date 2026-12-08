@@ -657,3 +657,61 @@ async fn partial_file_write_failure_is_a_miss_not_corrupt_application_data() {
     );
     drop(cache);
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn failed_volatile_drop_cleanup_is_retried_on_next_construction() {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+    let directory = tempdir::TempDir::new_in(".", "cache-cleanup-retry").unwrap();
+    let mut store = DiscreteFileStoreVolatile::<
+        i32,
+        Value,
+        JsonDiscreteFileSerializerDeserializer<Value>,
+    >::new(directory.path())
+    .unwrap();
+    store.put(1, Value(10)).await.unwrap();
+    let path = fs::read_dir(directory.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    // Deny deletion with an owned file handle, without changing filesystem permissions.
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    drop(store);
+    assert!(path.exists());
+    assert!(
+        DiscreteFileStoreVolatile::<i32, Value, JsonDiscreteFileSerializerDeserializer<Value>>::new(
+            directory.path(),
+        )
+        .is_err()
+    );
+    drop(held);
+
+    let store = DiscreteFileStoreVolatile::<
+        i32,
+        Value,
+        JsonDiscreteFileSerializerDeserializer<Value>,
+    >::new(directory.path())
+    .unwrap();
+    assert_eq!(store.keys().await.count(), 0);
+    assert!(!path.exists());
+    let mut cache = ManagedCache::new(
+        PullHydrator::new(store, CanonicalSource::new(11)),
+        InvalidCacheEntryBehavior::ReturnNotValid,
+    );
+    assert_eq!(
+        cache.get(&1).await.unwrap(),
+        CacheLookupSuccess::Miss(Value(11))
+    );
+    assert_eq!(
+        cache.get(&1).await.unwrap(),
+        CacheLookupSuccess::Hit(Value(11))
+    );
+    drop(cache);
+}
