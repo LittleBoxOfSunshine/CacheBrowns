@@ -24,13 +24,12 @@ pub type FifoReplacement<Key, Value, S> =
 mod tests {
     use std::{io::Error, num::NonZeroUsize};
 
+    use super::FifoReplacement;
     use crate::store::{
         Store,
         memory::MemoryStore,
         test_helpers::{MockStore, MockStoreWrapper},
     };
-
-    use super::FifoReplacement;
 
     fn capacity(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).unwrap()
