@@ -22,9 +22,10 @@ use crate::{CacheBrownsResult, store::Store};
 /// at startup, or at any other point during its lifetime may lead to undefined behavior.
 ///
 /// An index of key to path mappings is held in memory. This index is rebuilt from existing data on
-/// startup by iterating over the files in the directory. If a record fails to deserialize, it is
-/// silently dropped. Since this is a cache, the rehydration is best-effort. The paths of all
-/// failures are returned.
+/// startup by iterating over the files in the directory. Individual records that cannot be read or
+/// deserialized are omitted from the index, and their paths are returned to the caller. Their files
+/// are not deleted. Directory creation or enumeration failures abort construction: an incomplete
+/// scan could hide existing keys and allow later writes to create duplicate records.
 ///
 /// Before using, *strongly consider* using [`DiscreteFileStoreVolatile`] instead. Do you really
 /// *need* this cache to rehydrate without hitting the source of record? Is the cost high when weighed
@@ -49,44 +50,54 @@ where
     Value: Clone + Serialize + for<'a> Deserialize<'a>,
     Serde: DiscreteFileSerializerDeserializer<Record<Key, Value>> + Send,
 {
+    /// Reopens the store, returning paths of individual records that could not be loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory cannot be created or completely enumerated, or if multiple
+    /// readable records have the same key. No store is returned on failure, and existing files are
+    /// left unchanged. Callers may explicitly choose another cache after handling the error.
     pub fn new<P: Into<PathBuf>>(
         cache_directory: P,
     ) -> Result<(Self, impl Iterator<Item = PathBuf>), Error> {
+        Self::new_with_read_dir(cache_directory.into(), |directory| {
+            fs::read_dir(directory)
+                .map(|entries| entries.map(|entry| entry.map(|entry| entry.path())))
+        })
+    }
+
+    fn new_with_read_dir<I>(
+        cache_directory: PathBuf,
+        read_dir: impl FnOnce(&Path) -> Result<I, Error>,
+    ) -> Result<(Self, vec::IntoIter<PathBuf>), Error>
+    where
+        I: IntoIterator<Item = Result<PathBuf, Error>>,
+    {
         let mut store = Self {
-            cache_directory: cache_directory.into(),
+            cache_directory,
             index: HashMap::new(),
             phantom_serde: Default::default(),
             phantom_value: Default::default(),
         };
-        let failures = Self::rehydrate_index(&mut store)?;
-
-        Ok((store, failures))
-    }
-
-    fn rehydrate_index(
-        store: &mut DiscreteFileStoreNonVolatile<Key, Record<Key, Value>, Serde>,
-    ) -> Result<impl Iterator<Item = PathBuf> + use<Key, Value, Serde>, Error> {
         fs::create_dir_all(store.cache_directory.as_path())?;
         let mut failures = Vec::new();
 
-        if let Ok(paths) = fs::read_dir(store.cache_directory.as_path()) {
-            for dir_entry in paths.flatten() {
-                let path = dir_entry.path();
+        for path in read_dir(store.cache_directory.as_path())? {
+            let path = path?;
 
-                if let Some(record) = get::<Serde, Record<Key, Value>>(&path) {
-                    if store.index.insert(record.key.clone(), path).is_some() {
-                        return Err(Error::new(
-                            ErrorKind::InvalidData,
-                            format!("Duplicate key {:?}", record.key),
-                        ));
-                    }
-                } else {
-                    failures.push(path);
+            if let Some(record) = get::<Serde, Record<Key, Value>>(&path) {
+                if store.index.insert(record.key.clone(), path).is_some() {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!("Duplicate key {:?}", record.key),
+                    ));
                 }
+            } else {
+                failures.push(path);
             }
         }
 
-        Ok(failures.into_iter())
+        Ok((store, failures.into_iter()))
     }
 }
 
@@ -757,6 +768,68 @@ mod tests {
         let dir = TempDir::new("test").unwrap();
         let store = non_volatile_from_path(&dir).unwrap().0;
         assert_eq!(0, store.keys().await.count());
+    }
+
+    #[tokio::test]
+    async fn non_volatile_directory_open_failure_aborts_construction() {
+        let dir = create_with_valid_file();
+        let original = fs::read(dir.path().join("a")).unwrap();
+        let result = DiscreteFileStoreNonVolatileJson::<u32, Record<u32, u32>>::new_with_read_dir(
+            dir.path().to_path_buf(),
+            |directory| {
+                assert!(directory.is_dir());
+                Err::<Vec<Result<PathBuf, Error>>, _>(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "injected directory open failure",
+                ))
+            },
+        );
+        let error = result
+            .err()
+            .expect("directory open failure must abort construction");
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "injected directory open failure");
+        assert_eq!(fs::read(dir.path().join("a")).unwrap(), original);
+
+        let (store, failures) = non_volatile_from_path(&dir).unwrap();
+        assert_eq!(failures.count(), 0);
+        assert_eq!(store.get(&VALID_DATA1_KEY).await, Some(42));
+    }
+
+    #[tokio::test]
+    async fn non_volatile_directory_entry_failure_rejects_partial_index() {
+        for read_first_record in [false, true] {
+            let dir = create_with_valid_file();
+            fs::write(dir.path().join("b"), VALID_DATA2).unwrap();
+            let original_a = fs::read(dir.path().join("a")).unwrap();
+            let original_b = fs::read(dir.path().join("b")).unwrap();
+            let mut entries = Vec::new();
+            if read_first_record {
+                entries.push(Ok(dir.path().join("a")));
+            }
+            entries.push(Err(Error::new(
+                ErrorKind::Interrupted,
+                "injected directory entry failure",
+            )));
+            entries.push(Ok(dir.path().join("b")));
+            let result =
+                DiscreteFileStoreNonVolatileJson::<u32, Record<u32, u32>>::new_with_read_dir(
+                    dir.path().to_path_buf(),
+                    |_| Ok(entries),
+                );
+            let error = result
+                .err()
+                .expect("entry failure must not return a partial store");
+            assert_eq!(error.kind(), ErrorKind::Interrupted);
+            assert_eq!(error.to_string(), "injected directory entry failure");
+            assert_eq!(fs::read(dir.path().join("a")).unwrap(), original_a);
+            assert_eq!(fs::read(dir.path().join("b")).unwrap(), original_b);
+
+            let (store, failures) = non_volatile_from_path(&dir).unwrap();
+            assert_eq!(failures.count(), 0);
+            assert_eq!(store.get(&VALID_DATA1_KEY).await, Some(42));
+            assert_eq!(store.get(&VALID_DATA2_KEY).await, Some(42));
+        }
     }
 
     #[tokio::test]
