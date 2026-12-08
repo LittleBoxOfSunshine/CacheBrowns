@@ -1,11 +1,13 @@
-use crate::{CacheBrownsResult, store::Store};
-use itertools::Itertools;
 use std::{
     borrow::Borrow,
     collections::{HashSet, hash_set},
     hash::Hash,
 };
+
+use itertools::Itertools;
 use tokio::sync::RwLock;
+
+use crate::{CacheBrownsResult, store::Store};
 // Tiered works with ripple propagation
 // So, if you want an LRU 2 tier (for scenario where you really just
 // want memory cache that can persist between boots) you would do:
@@ -306,14 +308,16 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use mockall::{Sequence, predicate::eq};
+
     use crate::store::{
         Store,
         memory::MemoryStore,
         test_helpers::{MockStore, MockStoreWrapper},
         tiered::{RippleMode, TieredStore},
     };
-    use mockall::{Sequence, predicate::eq};
-    use std::collections::HashMap;
 
     #[tokio::test]
     async fn happy_path() {

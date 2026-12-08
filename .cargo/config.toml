@@ -1,0 +1,2 @@
+[alias]
+format = "fmt -- --config normalize_comments=true --config imports_granularity=Crate --config group_imports=StdExternalCrate"

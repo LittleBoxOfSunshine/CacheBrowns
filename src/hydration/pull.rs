@@ -1,11 +1,13 @@
+use std::borrow::Borrow;
+
+use tokio::sync::RwLock;
+
 use crate::{
     CacheBrownsResult,
     hydration::{CacheLookupSuccess, Hydrator, StoreResult},
     source_of_record::SourceOfRecord,
     store::Store,
 };
-use std::borrow::Borrow;
-use tokio::sync::RwLock;
 
 /// [`PullHydrator`] hydrates the cache by immediately calling out to the [`SourceOfRecord`]
 /// any time data is missing or stale to attempt to provide current data.
@@ -108,13 +110,15 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::vec;
+
+    use test_case::test_case;
+
     use crate::{
         hydration::{CacheLookupSuccess, Hydrator, pull::PullHydrator},
         source_of_record::test_helpers::{MockSor, MockSorWrapper},
         store::test_helpers::{MockStore, MockStoreWrapper},
     };
-    use std::vec;
-    use test_case::test_case;
 
     fn base_fakes() -> (MockStore, MockSor) {
         (MockStore::new(), MockSor::new())

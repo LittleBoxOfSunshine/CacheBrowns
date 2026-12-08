@@ -1,5 +1,6 @@
-use crate::CacheBrownsResult;
 use std::borrow::Borrow;
+
+use crate::CacheBrownsResult;
 
 pub mod polling;
 pub mod pull;

@@ -1,5 +1,6 @@
-use crate::CacheBrownsResult;
 use std::borrow::Borrow;
+
+use crate::CacheBrownsResult;
 
 pub mod discrete_files;
 pub mod memory;
@@ -201,11 +202,12 @@ pub trait Store {
 
 #[cfg(test)]
 pub mod test_helpers {
-    use super::*;
-    use mockall::automock;
+    use std::vec;
 
     use itertools::Itertools;
-    use std::vec;
+    use mockall::automock;
+
+    use super::*;
 
     pub struct Store {}
 
