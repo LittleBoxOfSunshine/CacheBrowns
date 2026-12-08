@@ -2,6 +2,8 @@ pub mod concurrent;
 pub mod http;
 pub mod pub_sub;
 
+pub use concurrent::JoinedSource;
+
 use std::{borrow::Borrow, future::Future};
 
 /// The [`SourceOfRecord`] represents the real location of the data and the semantics of when it is
@@ -10,6 +12,7 @@ use std::{borrow::Borrow, future::Future};
 ///
 /// It is the key trait for decoupling the application logic from the general purpose strategy
 /// implementations. Implementations can be composed to reuse and customize common implementations.
+/// Wrap a source in [`JoinedSource`] to share overlapping retrievals for the same key.
 #[trait_variant::make(Send + Sync)]
 pub trait SourceOfRecord {
     type Key: Clone + Send + Sync;
