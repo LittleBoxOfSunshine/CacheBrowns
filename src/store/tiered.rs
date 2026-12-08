@@ -1,9 +1,13 @@
-use std::borrow::Borrow;
+use std::{
+    borrow::Borrow,
+    collections::{HashSet, hash_set},
+    hash::Hash,
+};
 
 use itertools::Itertools;
 use tokio::sync::RwLock;
 
-use crate::{store::Store, CacheBrownsResult};
+use crate::{CacheBrownsResult, store::Store};
 // Tiered works with ripple propagation
 // So, if you want an LRU 2 tier (for scenario where you really just
 // want memory cache that can persist between boots) you would do:
@@ -49,6 +53,9 @@ pub enum RippleMode {
 /// because writes are infallible, but we could have a situation where the eviction policy of `T1`
 /// leads the value to be evicted. Now, the next read of the value will be exposed to the prior
 /// state still held in `T2` effectively "rolling back" the data.
+///
+/// Tiers form one logical store: key enumeration includes every tier and deduplicates keys using
+/// [`Eq`] and [`Hash`]. Enumeration order is unspecified.
 pub struct TieredStore<Tier, Next> {
     inner: RwLock<Tier>,
     next: RwLock<Next>,
@@ -103,18 +110,17 @@ where
 
 impl<K, Tier, Next> Store for TieredStore<Tier, Next>
 where
-    K: Clone + Send + Sync,
+    K: Clone + Eq + Hash + Send + Sync,
     Tier: Store<Key = K, Value = Next::Value> + Sync,
     Next: Store<Key = K> + Sync,
 {
     type Key = Tier::Key;
     type Value = Tier::Value;
-    type KeyIterator = std::vec::IntoIter<Self::Key>;
+    type KeyIterator = hash_set::IntoIter<Self::Key>;
     type FlushResultIterator = std::vec::IntoIter<CacheBrownsResult<Self::Key>>;
 
     async fn get<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
-        let lock = self.inner.read().await;
-        let current_tier_value = lock.get(key).await;
+        let current_tier_value = self.inner.read().await.get(key).await;
 
         // Walk down tiers until value is found.
         match current_tier_value {
@@ -130,7 +136,8 @@ where
                 }
             }
             None => {
-                match self.inner.read().await.get(key).await {
+                let lower_tier_value = self.next.read().await.get(key).await;
+                match lower_tier_value {
                     None => None,
                     Some(value) => {
                         // Best effort, there is no correctness issue we're just attempting to use
@@ -156,12 +163,11 @@ where
     async fn peek<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
         // We want to exit on the cheapest value, as it will match all the way down.
         // No side effects exist to consider, so no propagation is needed.
-        self.inner
-            .read()
-            .await
-            .peek(key)
-            .await
-            .or(self.next.read().await.peek(key).await)
+        let value = self.inner.read().await.peek(key).await;
+        match value {
+            Some(_) => value,
+            None => self.next.read().await.peek(key).await,
+        }
     }
 
     async fn put(&mut self, key: Self::Key, value: Self::Value) -> CacheBrownsResult<()> {
@@ -187,8 +193,8 @@ where
         &mut self,
         key: &Q,
     ) -> CacheBrownsResult<Option<Self::Key>> {
-        self.next.write().await.delete(key).await?;
-        self.inner.write().await.delete(key).await
+        let lower_key = self.next.write().await.delete(key).await?;
+        Ok(self.inner.write().await.delete(key).await?.or(lower_key))
     }
 
     async fn take<Q: Borrow<Self::Key> + Sync>(
@@ -219,15 +225,20 @@ where
     }
 
     async fn keys(&self) -> Self::KeyIterator {
-        // From an external perspective, store is a monolith. Propagate to lowest (biggest) tier.
-        let lock = self.next.read().await;
-        let keys = lock.keys().await;
-        keys.collect_vec().into_iter()
+        let mut keys: HashSet<Self::Key> = {
+            let inner = self.inner.read().await;
+            inner.keys().await.collect()
+        };
+        {
+            let next = self.next.read().await;
+            keys.extend(next.keys().await);
+        }
+        keys.into_iter()
     }
 
     async fn contains<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> bool {
-        // From an external perspective, store is a monolith. Propagate to lowest (biggest) tier.
-        self.next.read().await.contains(key).await
+        // Tiers form one logical store; a key may exist only in an upper tier.
+        self.inner.read().await.contains(key).await || self.next.read().await.contains(key).await
     }
 }
 
@@ -237,7 +248,7 @@ where
 {
     type Key = Tier::Key;
     type Value = Tier::Value;
-    type KeyIterator = std::vec::IntoIter<<Tier as Store>::Key>;
+    type KeyIterator = Tier::KeyIterator;
     type FlushResultIterator = std::vec::IntoIter<CacheBrownsResult<Self::Key>>;
 
     async fn get<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
@@ -287,8 +298,7 @@ where
 
     async fn keys(&self) -> Self::KeyIterator {
         let next = self.next.read().await;
-        let keys = next.keys().await;
-        keys.collect_vec().into_iter()
+        next.keys().await
     }
 
     async fn contains<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> bool {
@@ -298,10 +308,15 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use mockall::{Sequence, predicate::eq};
+
     use crate::store::{
-        memory::MemoryStore,
-        tiered::{RippleMode, TieredStore},
         Store,
+        memory::MemoryStore,
+        test_helpers::{MockStore, MockStoreWrapper},
+        tiered::{RippleMode, TieredStore},
     };
 
     #[tokio::test]
@@ -314,44 +329,451 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unified_cache_side_effects_propagate() {}
+    async fn unified_cache_side_effects_propagate() {
+        let mut upper = MockStore::new();
+        upper.expect_get().once().with(eq(1)).return_const(Some(10));
+        let mut lower = MockStore::new();
+        lower.expect_poke().once().with(eq(1)).return_const(());
+
+        assert_eq!(
+            mock_tiers(RippleMode::Unified, upper, lower).get(&1).await,
+            Some(10)
+        );
+    }
 
     #[tokio::test]
-    async fn short_circuit_cache_side_effects_do_not_propagate() {}
+    async fn short_circuit_cache_side_effects_do_not_propagate() {
+        let mut upper = MockStore::new();
+        upper.expect_get().once().with(eq(1)).return_const(Some(10));
+        let lower = MockStore::new();
+
+        assert_eq!(
+            mock_tiers(RippleMode::ShortCircuit, upper, lower)
+                .get(&1)
+                .await,
+            Some(10)
+        );
+    }
 
     #[tokio::test]
-    async fn get_from_lower_tier() {}
+    async fn get_from_lower_tier() {
+        let upper = MemoryStore::new();
+        let lower = MemoryStore::from(HashMap::from([(1, 10)]));
+        let store = TieredStore::new(RippleMode::ShortCircuit, upper).tier(lower);
+
+        assert_eq!(store.get(&1).await, Some(10));
+        assert_eq!(
+            store.next.read().await.inner.read().await.peek(&1).await,
+            Some(10)
+        );
+        assert_eq!(store.get(&2).await, None);
+    }
 
     #[tokio::test]
-    async fn get_from_lower_tier_repeats_due_to_upper_tier_insert_failure() {}
+    async fn get_from_lower_tier_repeats_due_to_upper_tier_insert_failure() {
+        let mut upper = MockStore::new();
+        upper.expect_get().times(2).with(eq(1)).return_const(None);
+        upper
+            .expect_put()
+            .times(2)
+            .with(eq(1), eq(10))
+            .returning(|_, _| Err(failure()));
+        let mut lower = MockStore::new();
+        lower
+            .expect_get()
+            .times(2)
+            .with(eq(1))
+            .return_const(Some(10));
+        let store = mock_tiers(RippleMode::ShortCircuit, upper, lower);
+
+        assert_eq!(store.get(&1).await, Some(10));
+        assert_eq!(store.get(&1).await, Some(10));
+    }
 
     #[tokio::test]
-    async fn poke_always_propagates() {}
+    async fn poke_always_propagates() {
+        for mode in [RippleMode::Unified, RippleMode::ShortCircuit] {
+            let mut upper = MockStore::new();
+            upper.expect_poke().once().with(eq(1)).return_const(());
+            let mut middle = MockStore::new();
+            middle.expect_poke().once().with(eq(1)).return_const(());
+            let mut lower = MockStore::new();
+            lower.expect_poke().once().with(eq(1)).return_const(());
+            mock_tiers(mode, upper, middle)
+                .tier(MockStoreWrapper::new(lower))
+                .poke(&1)
+                .await;
+        }
+    }
 
     #[tokio::test]
-    async fn flush_with_mixed_failures() {}
+    async fn flush_with_mixed_failures() {
+        let mut sequence = Sequence::new();
+        let mut lower = MockStore::new();
+        lower
+            .expect_flush()
+            .once()
+            .in_sequence(&mut sequence)
+            .returning(|| vec![Err(failure()), Ok(2)].into_iter());
+        let mut upper = MockStore::new();
+        upper
+            .expect_flush()
+            .once()
+            .in_sequence(&mut sequence)
+            .returning(|| vec![Ok(1), Err(failure())].into_iter());
+        let mut store = mock_tiers(RippleMode::ShortCircuit, upper, lower);
+
+        let results: Vec<_> = store.flush().await.collect();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results.iter().filter(|r| r.is_err()).count(), 2);
+        assert_eq!(
+            results
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+    }
 
     #[tokio::test]
-    async fn flush_happy_path() {}
+    async fn flush_happy_path() {
+        let mut store = TieredStore::new(
+            RippleMode::ShortCircuit,
+            MemoryStore::from(HashMap::from([(1, 10), (2, 20)])),
+        )
+        .tier(MemoryStore::from(HashMap::from([(2, 20), (3, 30)])));
+
+        let mut keys: Vec<_> = store.flush().await.map(Result::unwrap).collect();
+        keys.sort();
+        assert_eq!(keys, vec![1, 2, 2, 3]);
+        assert_eq!(store.keys().await.count(), 0);
+        for key in 1..=3 {
+            assert_eq!(store.peek(&key).await, None);
+        }
+        assert_eq!(store.flush().await.count(), 0);
+    }
 
     #[tokio::test]
-    async fn update_cascades() {}
+    async fn update_cascades() {
+        let mut store = TieredStore::new(
+            RippleMode::ShortCircuit,
+            MemoryStore::from(HashMap::from([(1, 10)])),
+        )
+        .tier(MemoryStore::from(HashMap::from([(1, 10), (2, 20)])));
+
+        store.update(1, 11).await.unwrap();
+        store.update(2, 22).await.unwrap();
+        store.update(3, 33).await.unwrap();
+
+        let tiers = store.next.read().await;
+        let upper = tiers.inner.read().await;
+        let lower = tiers.next.read().await;
+        assert_eq!(upper.peek(&1).await, Some(11));
+        assert_eq!(lower.peek(&1).await, Some(11));
+        assert_eq!(upper.peek(&2).await, None);
+        assert_eq!(lower.peek(&2).await, Some(22));
+        assert!(!upper.contains(&3).await);
+        assert!(!lower.contains(&3).await);
+    }
 
     #[tokio::test]
-    async fn update_lower_tier_fails() {}
+    async fn update_lower_tier_fails() {
+        let upper = MockStore::new();
+        let mut lower = MockStore::new();
+        lower
+            .expect_update()
+            .once()
+            .with(eq(1), eq(11))
+            .returning(|_, _| Err(failure()));
+        let mut store = mock_tiers(RippleMode::ShortCircuit, upper, lower);
+
+        assert_eq!(
+            store.update(1, 11).await.unwrap_err().to_string(),
+            "store failure"
+        );
+    }
 
     #[tokio::test]
-    async fn update_upper_tier_fails_then_evicts_no_rollbacks_occur() {}
+    async fn update_upper_tier_fails_then_evicts_no_rollbacks_occur() {
+        let mut upper = MockStore::new();
+        upper
+            .expect_update()
+            .once()
+            .with(eq(1), eq(11))
+            .returning(|_, _| Err(failure()));
+        upper.expect_get().once().with(eq(1)).return_const(None);
+        upper
+            .expect_put()
+            .once()
+            .with(eq(1), eq(11))
+            .returning(|_, _| Ok(()));
+        let mut store = TieredStore::new(RippleMode::ShortCircuit, MockStoreWrapper::new(upper))
+            .tier(MemoryStore::from(HashMap::from([(1, 10)])));
+
+        assert!(store.update(1, 11).await.is_err());
+        assert_eq!(
+            store.next.read().await.next.read().await.peek(&1).await,
+            Some(11)
+        );
+        // The upper tier has evicted its old value by the time of this read.
+        assert_eq!(store.get(&1).await, Some(11));
+    }
 
     #[tokio::test]
-    async fn take_propagates_delete() {}
+    async fn take_propagates_delete() {
+        let mut sequence = Sequence::new();
+        let mut lower = MockStore::new();
+        lower
+            .expect_take()
+            .once()
+            .with(eq(1))
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(Some((1, 10))));
+        let mut upper = MockStore::new();
+        upper
+            .expect_delete()
+            .once()
+            .with(eq(1))
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(Some(1)));
+        let mut store = mock_tiers(RippleMode::ShortCircuit, upper, lower);
+
+        assert_eq!(store.take(&1).await.unwrap(), Some((1, 10)));
+    }
 
     #[tokio::test]
-    async fn keys_merges_all_layers() {}
+    async fn keys_merges_all_layers() {
+        let store = TieredStore::new(
+            RippleMode::ShortCircuit,
+            MemoryStore::from(HashMap::from([(1, 10)])),
+        )
+        .tier(MemoryStore::from(HashMap::from([(1, 10), (2, 20)])))
+        .tier(MemoryStore::from(HashMap::from([(3, 30)])));
+
+        let mut keys: Vec<_> = store.keys().await.collect();
+        keys.sort();
+        assert_eq!(keys, vec![1, 2, 3]);
+    }
 
     #[tokio::test]
-    async fn contains_cascades() {}
+    async fn keys_deduplicates_without_per_key_store_lookups() {
+        let mut upper = MockStore::new();
+        upper
+            .expect_keys()
+            .once()
+            .returning(|| vec![&1, &2].into_iter());
+        let mut lower = MockStore::new();
+        lower
+            .expect_keys()
+            .once()
+            .returning(|| vec![&2, &3].into_iter());
+        let store = mock_tiers(RippleMode::ShortCircuit, upper, lower);
+
+        let mut keys: Vec<_> = store.keys().await.collect();
+        keys.sort();
+        assert_eq!(keys, vec![1, 2, 3]);
+    }
 
     #[tokio::test]
-    async fn contains_early_exit() {}
+    async fn contains_cascades() {
+        let mut upper = MockStore::new();
+        upper.expect_contains().times(2).return_const(false);
+        let mut lower = MockStore::new();
+        lower
+            .expect_contains()
+            .once()
+            .with(eq(1))
+            .return_const(true);
+        lower
+            .expect_contains()
+            .once()
+            .with(eq(2))
+            .return_const(false);
+        let store = mock_tiers(RippleMode::ShortCircuit, upper, lower);
+
+        assert!(store.contains(&1).await);
+        assert!(!store.contains(&2).await);
+    }
+
+    #[tokio::test]
+    async fn contains_early_exit() {
+        let mut upper = MockStore::new();
+        upper
+            .expect_contains()
+            .once()
+            .with(eq(1))
+            .return_const(true);
+        let store = mock_tiers(RippleMode::ShortCircuit, upper, MockStore::new());
+
+        assert!(store.contains(&1).await);
+    }
+
+    #[tokio::test]
+    async fn peek_short_circuits_without_usage_side_effects() {
+        let mut upper = MockStore::new();
+        upper
+            .expect_peek()
+            .once()
+            .with(eq(1))
+            .return_const(Some(10));
+        let store = mock_tiers(RippleMode::Unified, upper, MockStore::new());
+
+        assert_eq!(store.peek(&1).await, Some(10));
+    }
+
+    #[tokio::test]
+    async fn peek_falls_back_to_lower_tier() {
+        let mut upper = MockStore::new();
+        upper.expect_peek().times(2).return_const(None);
+        let mut lower = MockStore::new();
+        lower
+            .expect_peek()
+            .once()
+            .with(eq(1))
+            .return_const(Some(10));
+        lower.expect_peek().once().with(eq(2)).return_const(None);
+        let store = mock_tiers(RippleMode::Unified, upper, lower);
+
+        assert_eq!(store.peek(&1).await, Some(10));
+        assert_eq!(store.peek(&2).await, None);
+    }
+
+    #[tokio::test]
+    async fn put_writes_lowest_tier_first() {
+        let mut sequence = Sequence::new();
+        let mut lower = MockStore::new();
+        lower
+            .expect_put()
+            .once()
+            .with(eq(1), eq(10))
+            .in_sequence(&mut sequence)
+            .returning(|_, _| Ok(()));
+        let mut middle = MockStore::new();
+        middle
+            .expect_put()
+            .once()
+            .with(eq(1), eq(10))
+            .in_sequence(&mut sequence)
+            .returning(|_, _| Ok(()));
+        let mut upper = MockStore::new();
+        upper
+            .expect_put()
+            .once()
+            .with(eq(1), eq(10))
+            .in_sequence(&mut sequence)
+            .returning(|_, _| Ok(()));
+        let mut store =
+            mock_tiers(RippleMode::ShortCircuit, upper, middle).tier(MockStoreWrapper::new(lower));
+
+        store.put(1, 10).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn put_stops_at_failing_lower_tier() {
+        let mut lower = MockStore::new();
+        lower
+            .expect_put()
+            .once()
+            .with(eq(1), eq(10))
+            .returning(|_, _| Err(failure()));
+        let mut store = mock_tiers(RippleMode::ShortCircuit, MockStore::new(), lower);
+
+        assert_eq!(
+            store.put(1, 10).await.unwrap_err().to_string(),
+            "store failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_reports_key_present_only_in_lower_tier() {
+        let mut store = TieredStore::new(RippleMode::ShortCircuit, MemoryStore::new())
+            .tier(MemoryStore::from(HashMap::from([(1, 10)])));
+
+        assert_eq!(store.delete(&1).await.unwrap(), Some(1));
+        assert_eq!(store.delete(&1).await.unwrap(), None);
+        assert!(!store.contains(&1).await);
+    }
+
+    #[tokio::test]
+    async fn delete_stops_at_failing_lower_tier() {
+        let mut lower = MockStore::new();
+        lower
+            .expect_delete()
+            .once()
+            .with(eq(1))
+            .returning(|_| Err(failure()));
+        let mut store = mock_tiers(RippleMode::ShortCircuit, MockStore::new(), lower);
+
+        assert_eq!(
+            store.delete(&1).await.unwrap_err().to_string(),
+            "store failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn take_falls_back_when_lower_tier_missing() {
+        let mut store = TieredStore::new(
+            RippleMode::ShortCircuit,
+            MemoryStore::from(HashMap::from([(1, 10)])),
+        )
+        .tier(MemoryStore::new());
+
+        assert_eq!(store.take(&1).await.unwrap(), Some((1, 10)));
+        assert_eq!(store.take(&1).await.unwrap(), None);
+        assert!(!store.contains(&1).await);
+    }
+
+    #[tokio::test]
+    async fn take_stops_at_failing_lower_tier() {
+        let mut lower = MockStore::new();
+        lower
+            .expect_take()
+            .once()
+            .with(eq(1))
+            .returning(|_| Err(failure()));
+        let mut store = mock_tiers(RippleMode::ShortCircuit, MockStore::new(), lower);
+
+        assert_eq!(
+            store.take(&1).await.unwrap_err().to_string(),
+            "store failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn take_stops_at_failing_middle_tier() {
+        let mut sequence = Sequence::new();
+        let mut lower = MockStore::new();
+        lower
+            .expect_take()
+            .once()
+            .with(eq(1))
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(Some((1, 10))));
+        let mut middle = MockStore::new();
+        middle
+            .expect_delete()
+            .once()
+            .with(eq(1))
+            .in_sequence(&mut sequence)
+            .returning(|_| Err(failure()));
+        let mut store = mock_tiers(RippleMode::ShortCircuit, MockStore::new(), middle)
+            .tier(MockStoreWrapper::new(lower));
+
+        assert_eq!(
+            store.take(&1).await.unwrap_err().to_string(),
+            "store failure"
+        );
+    }
+
+    fn failure() -> Box<dyn std::error::Error + Send> {
+        Box::new(std::io::Error::other("store failure"))
+    }
+
+    fn mock_tiers(
+        mode: RippleMode,
+        upper: MockStore,
+        lower: MockStore,
+    ) -> TieredStore<(), TieredStore<MockStoreWrapper, MockStoreWrapper>> {
+        TieredStore::new(mode, MockStoreWrapper::new(upper)).tier(MockStoreWrapper::new(lower))
+    }
 }

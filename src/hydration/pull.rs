@@ -3,10 +3,10 @@ use std::borrow::Borrow;
 use tokio::sync::RwLock;
 
 use crate::{
+    CacheBrownsResult,
     hydration::{CacheLookupSuccess, Hydrator, StoreResult},
     source_of_record::SourceOfRecord,
     store::Store,
-    CacheBrownsResult,
 };
 
 /// [`PullHydrator`] hydrates the cache by immediately calling out to the [`SourceOfRecord`]
@@ -112,8 +112,10 @@ where
 mod tests {
     use std::vec;
 
+    use test_case::test_case;
+
     use crate::{
-        hydration::{pull::PullHydrator, CacheLookupSuccess, Hydrator},
+        hydration::{CacheLookupSuccess, Hydrator, pull::PullHydrator},
         source_of_record::test_helpers::{MockSor, MockSorWrapper},
         store::test_helpers::{MockStore, MockStoreWrapper},
     };
@@ -221,5 +223,65 @@ mod tests {
         let hydrator = PullHydrator::new(store, data_source);
 
         hydrator.stop_tracking(&42).await.unwrap()
+    }
+
+    #[test_case(None, CacheLookupSuccess::Miss(55); "miss")]
+    #[test_case(Some(42), CacheLookupSuccess::Refresh(55); "refresh")]
+    #[tokio::test]
+    async fn failed_put_does_not_hide_retrieved_data(
+        cached: Option<i32>,
+        expected: CacheLookupSuccess<i32>,
+    ) {
+        let (mut store, mut source) = base_fakes();
+        store.expect_get().once().return_const(cached);
+        store
+            .expect_put()
+            .once()
+            .withf(|key, value| *key == 1 && *value == 55)
+            .returning(|_, _| Err(Box::new(std::io::Error::other("write failed"))));
+        match cached {
+            Some(value) => {
+                source.expect_is_valid().once().return_const(false);
+                source
+                    .expect_retrieve_with_hint()
+                    .once()
+                    .withf(move |key, hint| *key == 1 && *hint == value)
+                    .return_const(Some(55));
+            }
+            None => {
+                source.expect_retrieve().once().return_const(Some(55));
+            }
+        }
+        let hydrator = PullHydrator::new(MockStoreWrapper::new(store), MockSorWrapper::new(source));
+
+        assert_eq!(hydrator.get(&1).await, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn failed_stop_tracking_does_not_bypass_validation() {
+        let (mut store, mut source) = base_fakes();
+        store
+            .expect_delete()
+            .once()
+            .returning(|_| Err(Box::new(std::io::Error::other("delete failed"))));
+        store.expect_get().times(2).return_const(Some(42));
+        source.expect_is_valid().times(2).return_const(false);
+        source.expect_retrieve_with_hint().once().return_const(None);
+        source
+            .expect_retrieve_with_hint()
+            .once()
+            .return_const(Some(55));
+        store.expect_put().once().returning(|_, _| Ok(()));
+        let hydrator = PullHydrator::new(MockStoreWrapper::new(store), MockSorWrapper::new(source));
+
+        assert_eq!(
+            hydrator.stop_tracking(&1).await.unwrap_err().to_string(),
+            "delete failed"
+        );
+        assert_eq!(hydrator.get(&1).await, Some(CacheLookupSuccess::Stale(42)));
+        assert_eq!(
+            hydrator.get(&1).await,
+            Some(CacheLookupSuccess::Refresh(55))
+        );
     }
 }

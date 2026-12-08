@@ -9,9 +9,9 @@ use std::{
 use thiserror::Error;
 
 use crate::{
+    CacheBrownsResult,
     hydration::{CacheLookupSuccess, Hydrator},
     managed_cache::CacheLookupFailure::NotFound,
-    CacheBrownsResult,
 };
 
 #[derive(Error, Debug)]
