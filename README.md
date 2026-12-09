@@ -101,6 +101,25 @@ not need to be handled by the application code, they can be injected as strategi
 This project welcomes contributions and suggestions. By making contributions, you agree that they will be made available
 under both licenses of this project.
 
+### Main branch rulesets
+
+The JSON files in [`.github/rulesets`](.github/rulesets) mirror the templates in
+[`LittleBoxOfSunshine/.github`](https://github.com/LittleBoxOfSunshine/.github/tree/f0cd355c47386807a1140b803af668a0cbb431e7/.github/rulesets):
+
+- `main-history` prevents deletion and force pushes to `main`.
+- `main-pull-requests` requires pull requests, code-owner review, resolved review
+  threads, and squash merges. It adds no required status checks or bypass actors.
+
+[`.github/CODEOWNERS`](.github/CODEOWNERS) supplies the same default owner as the
+shared repository so the code-owner review rule has an owner to request.
+
+These files are importable configuration, not automatically applied settings.
+After merging, a repository administrator must import each JSON file through
+**Settings > Rules > Rulesets > New ruleset > Import a ruleset** and verify that
+both rulesets are active and target `refs/heads/main`. When updating existing
+rulesets, edit the matching ruleset rather than creating a duplicate. Existing
+classic branch protections and unrelated rulesets should be preserved.
+
 ## Acknowledgments
 
 This project is a fork of an open source Microsoft Hackathon project. It sat around as a PoC for a while in C++ before
