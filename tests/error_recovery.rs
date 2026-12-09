@@ -5,7 +5,7 @@ use std::{
     io::{BufReader, BufWriter, Write},
     num::NonZeroUsize,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Once,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -47,15 +47,25 @@ impl Write for EventWriter {
     }
 }
 
-fn capture_errors() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<u8>>>) {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let writer = events.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(move || EventWriter(writer.clone()))
-        .finish();
-    (tracing::subscriber::set_default(subscriber), events)
+thread_local! {
+    static CAPTURED_EVENTS: Arc<Mutex<Vec<u8>>> = Arc::default();
+}
+
+fn capture_errors() -> Arc<Mutex<Vec<u8>>> {
+    static INIT: Once = Once::new();
+    // Keep callsite interest stable across parallel tests, with output isolated per test thread.
+    INIT.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(|| CAPTURED_EVENTS.with(|events| EventWriter(events.clone())))
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+    });
+    CAPTURED_EVENTS.with(|events| {
+        events.lock().unwrap().clear();
+        events.clone()
+    })
 }
 
 #[tokio::test]
@@ -111,7 +121,7 @@ async fn managed_lookups_distinguish_source_errors_from_missing_values() {
 
 #[tokio::test]
 async fn source_errors_do_not_bypass_the_stale_value_policy() {
-    let (_guard, events) = capture_errors();
+    let events = capture_errors();
     let mut store = FaultStore::default();
     store.put(1, Value(10)).await.unwrap();
     let source = CanonicalSource::new(11);
@@ -193,7 +203,7 @@ async fn joined_and_limited_sources_share_failures_without_erasing_the_cause() {
 
 #[tokio::test]
 async fn nonfatal_persistence_promotion_and_cleanup_failures_emit_diagnostics() {
-    let (_guard, events) = capture_errors();
+    let events = capture_errors();
     let upper = FaultStore::default();
     upper.fail_put.store(true, Ordering::SeqCst);
     let mut pull = ManagedCache::new(
@@ -249,7 +259,7 @@ async fn nonfatal_persistence_promotion_and_cleanup_failures_emit_diagnostics() 
 async fn destructor_cleanup_failures_are_reported_without_panicking() {
     use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
 
-    let (_guard, events) = capture_errors();
+    let events = capture_errors();
     let directory = tempdir::TempDir::new("reported-drop-failure").unwrap();
     let mut store = DiscreteFileStoreVolatile::<
         i32,
@@ -301,7 +311,7 @@ async fn fallible_reads_keep_their_cause_through_replacement_and_tier_layers() {
 
 #[tokio::test]
 async fn upper_read_failure_can_still_use_a_healthy_lower_tier() {
-    let (_guard, events) = capture_errors();
+    let events = capture_errors();
     let upper = FaultStore::default();
     upper.fail_read.store(true, Ordering::SeqCst);
     let mut lower = MemoryStore::new();
@@ -770,7 +780,7 @@ impl SourceOfRecord for ControlledSource {
 
 #[tokio::test]
 async fn failed_poll_update_is_retried_without_exposing_stale_data_as_valid() {
-    let (_guard, events) = capture_errors();
+    let events = capture_errors();
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut store = FaultStore::default();
         store.put(1, Value(10)).await.unwrap();
