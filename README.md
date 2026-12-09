@@ -27,17 +27,6 @@ powering Azure IMDS and Azure Boost.
 See the [docs.rs page](https://docs.rs/cache_browns/latest/cache_browns/) for full details. This README focuses on the
 theory behind the project.
 
-### LIFO replacement
-
-`store::replacement::lifo::LifoReplacement::new(capacity, store).await?` wraps a
-`Store` with a `NonZeroUsize` entry capacity. It evicts the newest resident insertion
-before admitting a new key. Reads, overwrites, and updates preserve insertion order;
-deletion followed by reinsertion makes a key newest.
-
-Insertion metadata is volatile. Prepopulated stores use their key iteration order,
-removing entries from the end until capacity is met. Eviction failures abort insertion;
-if a subsequent write fails, an already evicted entry remains absent.
-
 ## Background
 
 This is a condensed discussion. Blog posts with more detail will come in the future.
