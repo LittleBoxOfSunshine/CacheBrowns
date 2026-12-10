@@ -59,7 +59,8 @@ where
     ///
     /// Returns an error if the directory cannot be created or completely enumerated, or if multiple
     /// readable records have the same key. No store is returned on failure, and existing files are
-    /// left unchanged. Callers may explicitly choose another cache after handling the error.
+    /// left unchanged. Enumeration stops at the first entry error; callers can retry construction
+    /// after resolving the failure or explicitly choose another cache.
     pub fn new<P: Into<PathBuf>>(
         cache_directory: P,
     ) -> Result<(Self, impl Iterator<Item = PathBuf>), Error> {
@@ -1401,6 +1402,100 @@ mod recovery_tests {
     #[tokio::test]
     async fn bincode_restart_drops_corruption_and_revalidates_surviving_records() {
         restart_recovery::<BincodeDiscreteFileSerializerDeserializer<Record<i32, Value>>>().await;
+    }
+
+    #[tokio::test]
+    async fn json_enumeration_failure_preserves_restart_recovery() {
+        enumeration_failure_recovery::<JsonDiscreteFileSerializerDeserializer<Record<i32, Value>>>(
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bincode_enumeration_failure_preserves_restart_recovery() {
+        enumeration_failure_recovery::<BincodeDiscreteFileSerializerDeserializer<Record<i32, Value>>>()
+            .await;
+    }
+
+    async fn enumeration_failure_recovery<Serde>()
+    where
+        Serde: DiscreteFileSerializerDeserializer<Record<i32, Value>> + Send + Sync,
+    {
+        for fail_at in [None, Some(0), Some(1), Some(2)] {
+            let directory = tempdir::TempDir::new_in(".", "cache-enumeration-recovery").unwrap();
+            let (mut store, failures) = reopen::<Serde>(directory.path());
+            assert!(failures.is_empty());
+            store.put(1, Value(10)).await.unwrap();
+            store.put(2, Value(20)).await.unwrap();
+            let paths = [
+                store.index.get(&1).unwrap().clone(),
+                store.index.get(&2).unwrap().clone(),
+            ];
+            let original = paths.each_ref().map(|path| fs::read(path).unwrap());
+            drop(store);
+
+            let result = Disk::<Serde>::new_with_read_dir(directory.path().to_path_buf(), |path| {
+                assert_eq!(path, directory.path());
+                assert!(path.is_dir());
+                let error = Error::new(ErrorKind::Interrupted, "injected enumeration failure");
+                let Some(fail_at) = fail_at else {
+                    return Err(error);
+                };
+                let mut entries: Vec<_> = paths[..fail_at].iter().cloned().map(Ok).collect();
+                entries.push(Err(error));
+                Ok(entries.into_iter().chain(std::iter::once_with(|| {
+                    panic!("enumeration must stop at the first entry error")
+                })))
+            });
+            let error = result
+                .err()
+                .expect("an incomplete scan must not yield a store");
+            assert_eq!(error.kind(), ErrorKind::Interrupted);
+            assert_eq!(error.to_string(), "injected enumeration failure");
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), paths.len());
+            for (path, bytes) in paths.iter().zip(original) {
+                assert_eq!(fs::read(path).unwrap(), bytes);
+            }
+
+            let source = Source::new();
+            source.values.lock().unwrap().insert(2, Value(21));
+            source.available.store(false, Ordering::SeqCst);
+            let (store, failures) = reopen::<Serde>(directory.path());
+            assert!(failures.is_empty());
+            let mut cache = ManagedCache::new(
+                PullHydrator::new(store, source.clone()),
+                InvalidCacheEntryBehavior::ReturnNotValid,
+            );
+            assert_eq!(
+                cache.get(&1).await.unwrap(),
+                CacheLookupSuccess::Hit(Value(10))
+            );
+            assert_eq!(source.fetches.load(Ordering::SeqCst), 0);
+            assert!(matches!(
+                cache.get(&2).await,
+                Err(CacheLookupFailure::NotValid)
+            ));
+            source.available.store(true, Ordering::SeqCst);
+            assert_eq!(
+                cache.get(&2).await.unwrap(),
+                CacheLookupSuccess::Refresh(Value(21))
+            );
+            drop(cache);
+
+            let (store, failures) = reopen::<Serde>(directory.path());
+            assert!(failures.is_empty());
+            source.available.store(false, Ordering::SeqCst);
+            let fetches = source.fetches.load(Ordering::SeqCst);
+            let mut cache = ManagedCache::new(
+                PullHydrator::new(store, source.clone()),
+                InvalidCacheEntryBehavior::ReturnNotValid,
+            );
+            assert_eq!(
+                cache.get(&2).await.unwrap(),
+                CacheLookupSuccess::Hit(Value(21))
+            );
+            assert_eq!(source.fetches.load(Ordering::SeqCst), fetches);
+        }
     }
 
     async fn restart_recovery<Serde>()
