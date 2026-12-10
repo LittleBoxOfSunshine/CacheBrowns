@@ -1,5 +1,6 @@
 pub mod lifo;
 pub mod lru;
+pub mod slru;
 pub mod ttl;
 
 fn validate_initial_capacity(
