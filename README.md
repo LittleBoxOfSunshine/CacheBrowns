@@ -27,42 +27,6 @@ powering Azure IMDS and Azure Boost.
 See the [docs.rs page](https://docs.rs/cache_browns/latest/cache_browns/) for full details. This README focuses on the
 theory behind the project.
 
-### TTL and time-aware LRU
-
-[`TtlReplacement`](https://docs.rs/cache_browns/latest/cache_browns/store/replacement/ttl/struct.TtlReplacement.html)
-adds expiration without a capacity limit. Construct it with a store and a function computing an
-`Instant` deadline from each key and value, for example
-`TtlReplacement::new(store, |_key, _value| Instant::now() + Duration::from_secs(60)).await?`.
-
-[`TlruReplacement`](https://docs.rs/cache_browns/latest/cache_browns/store/replacement/tlru/struct.TlruReplacement.html)
-reuses TTL expiration and adds bounded, time-aware LRU replacement:
-
-```rust
-use std::{num::NonZeroUsize, time::{Duration, Instant}};
-use cache_browns::store::{Store, memory::MemoryStore, replacement::tlru::TlruReplacement};
-
-async fn example() -> cache_browns::CacheBrownsResult<()> {
-    let mut cache = TlruReplacement::new(
-        NonZeroUsize::new(100).unwrap(),
-        MemoryStore::<String, String>::new(),
-        |_key, _value| Instant::now() + Duration::from_secs(60),
-    ).await?;
-    cache.put("key".into(), "value".into()).await?;
-    assert_eq!(cache.get(&"key".to_owned()).await, Some("value".to_owned()));
-    Ok(())
-}
-```
-
-Expired entries are hidden immediately and reclaimed on the next put. When full, TLRU evicts the
-least recently used entry whose deadline is no later than the incoming entry's deadline, falling
-back to ordinary LRU if no entry qualifies. Reads do not extend deadlines; successful puts and
-updates recalculate them. Updates preserve usage order and do not revive expired entries.
-Expiration metadata is in memory and is recalculated for pre-existing data on construction.
-`TlruReplacement::new(capacity, store, time_to_use)` rejects oversized stores before deleting
-anything, counting all existing keys, including expired entries. Use
-`TlruReplacement::new_trimming(capacity, store, time_to_use)` to opt into removing expired entries
-and evicting excess entries during construction. TTL alone has no capacity limit.
-
 ## Background
 
 This is a condensed discussion. Blog posts with more detail will come in the future.
