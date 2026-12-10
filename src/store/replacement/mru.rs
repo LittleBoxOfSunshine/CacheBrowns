@@ -143,13 +143,17 @@ where
     type FlushResultIterator = vec::IntoIter<CacheBrownsResult<Key>>;
 
     async fn get<Q: Borrow<Key> + Sync>(&self, key: &Q) -> Option<Value> {
-        let value = self.store.get(key).await;
+        crate::legacy_lookup(self.try_get(key).await, "mru.get")
+    }
+
+    async fn try_get<Q: Borrow<Key> + Sync>(&self, key: &Q) -> CacheBrownsResult<Option<Value>> {
+        let value = self.store.try_get(key).await?;
         if value.is_some() {
             self.touch(key.borrow());
         } else {
             self.forget(key.borrow());
         }
-        value
+        Ok(value)
     }
 
     async fn poke<Q: Borrow<Key> + Sync>(&self, key: &Q) {
@@ -163,6 +167,10 @@ where
 
     async fn peek<Q: Borrow<Key> + Sync>(&self, key: &Q) -> Option<Value> {
         self.store.peek(key).await
+    }
+
+    async fn try_peek<Q: Borrow<Key> + Sync>(&self, key: &Q) -> CacheBrownsResult<Option<Value>> {
+        self.store.try_peek(key).await
     }
 
     async fn put(&mut self, key: Key, value: Value) -> CacheBrownsResult<()> {

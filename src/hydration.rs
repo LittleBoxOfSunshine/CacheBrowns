@@ -28,6 +28,15 @@ pub trait Hydrator {
         key: &Q,
     ) -> Option<CacheLookupSuccess<Self::Value>>;
 
+    /// Fallible lookup used by managed caches to preserve source failures.
+    async fn try_get<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<CacheLookupSuccess<Self::Value>>> {
+        let value = self.get(key);
+        async move { Ok(value.await) }
+    }
+
     async fn flush(&self) -> Self::FlushResultIterator;
 
     async fn stop_tracking<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> CacheBrownsResult<()>;

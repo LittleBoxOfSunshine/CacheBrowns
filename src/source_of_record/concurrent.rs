@@ -1,3 +1,9 @@
+//! Generic [`SourceOfRecord`] wrappers that control how many calls reach the wrapped source.
+//!
+//! Hydrators deliberately don't prevent parallel or redundant calls; these wrappers are where that
+//! policy lives. They compose. Put [`JoinedSource`] outermost so that callers waiting
+//! on a shared call don't hold a [`ConcurrencyLimitedSourceOfRecord`] permit.
+
 use std::{
     borrow::Borrow,
     collections::HashMap,
@@ -10,11 +16,34 @@ use std::{
 
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
-use crate::source_of_record::SourceOfRecord;
+use crate::{CacheBrownsResult, source_of_record::SourceOfRecord};
+
+type SourceOutcome<V> = Result<Option<V>, Arc<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Debug)]
+struct SharedSourceError(Arc<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Display for SharedSourceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for SharedSourceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+fn clone_outcome<V: Clone>(result: &SourceOutcome<V>) -> CacheBrownsResult<Option<V>> {
+    result.clone().map_err(|error| {
+        Box::new(SharedSourceError(error)) as Box<dyn std::error::Error + Send + Sync>
+    })
+}
 
 enum Flight<'a, V> {
-    Pending(Pin<Box<dyn Future<Output = Option<V>> + Send + Sync + 'a>>),
-    Done(Option<V>),
+    Pending(Pin<Box<dyn Future<Output = CacheBrownsResult<Option<V>>> + Send + Sync + 'a>>),
+    Done(SourceOutcome<V>),
 }
 
 type Flights<'a, K, V> = Mutex<HashMap<K, Weak<AsyncMutex<Flight<'a, V>>>>>;
@@ -36,16 +65,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// If the caller driving a shared call is dropped, another waiter resumes the same future.
 /// Dropping all callers cancels the future; no background task is spawned.
-///
-/// Hydrators deliberately don't prevent parallel or redundant calls. Put
-/// [`CoalescingSourceOfRecord`] as the outermost layer so that callers waiting on a shared call
-/// don't hold a [`ConcurrencyLimitedSourceOfRecord`] permit.
-pub struct CoalescingSourceOfRecord<'a, Sor: SourceOfRecord> {
+pub struct JoinedSource<'a, Sor: SourceOfRecord> {
     inner: Arc<Sor>,
     in_flight: Flights<'a, Sor::Key, Sor::Value>,
 }
 
-impl<Sor: SourceOfRecord> CoalescingSourceOfRecord<'_, Sor> {
+pub use JoinedSource as CoalescingSourceOfRecord;
+
+impl<Sor: SourceOfRecord> JoinedSource<'_, Sor> {
     pub fn new(inner: Sor) -> Self {
         Self {
             inner: Arc::new(inner),
@@ -54,7 +81,7 @@ impl<Sor: SourceOfRecord> CoalescingSourceOfRecord<'_, Sor> {
     }
 }
 
-impl<'a, Sor> CoalescingSourceOfRecord<'a, Sor>
+impl<'a, Sor> JoinedSource<'a, Sor>
 where
     Sor: SourceOfRecord,
     Sor::Key: Eq + Hash,
@@ -63,9 +90,9 @@ where
         &self,
         key: &Sor::Key,
         retrieve: impl FnOnce() -> Fut + Send,
-    ) -> Option<Sor::Value>
+    ) -> CacheBrownsResult<Option<Sor::Value>>
     where
-        Fut: Future<Output = Option<Sor::Value>> + Send + Sync + 'a,
+        Fut: Future<Output = CacheBrownsResult<Option<Sor::Value>>> + Send + Sync + 'a,
     {
         // Declare this first so the caller releases its strong reference before pruning the map.
         let _departure = Departure {
@@ -84,12 +111,13 @@ where
         let mut state = flight.lock().await;
         match &mut *state {
             Flight::Pending(future) => {
-                let result = future.await;
+                let result = future.await.map_err(Arc::from);
                 lock(&self.in_flight).remove(key);
-                *state = Flight::Done(result.clone());
-                result
+                let output = clone_outcome(&result);
+                *state = Flight::Done(result);
+                output
             }
-            Flight::Done(result) => result.clone(),
+            Flight::Done(result) => clone_outcome(result),
         }
     }
 }
@@ -114,7 +142,7 @@ impl<Key: Eq + Hash, Value> Drop for Departure<'_, '_, Key, Value> {
     }
 }
 
-impl<'a, Sor> SourceOfRecord for CoalescingSourceOfRecord<'a, Sor>
+impl<'a, Sor> SourceOfRecord for JoinedSource<'a, Sor>
 where
     Sor: SourceOfRecord + 'a,
     Sor::Key: Eq + Hash + 'a,
@@ -124,10 +152,17 @@ where
     type Value = Sor::Value;
 
     async fn retrieve<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
+        crate::legacy_lookup(self.try_retrieve(key).await, "joined.retrieve")
+    }
+
+    async fn try_retrieve<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
         let key = key.borrow();
         self.coalesce(key, || {
             let (inner, key) = (self.inner.clone(), key.clone());
-            async move { inner.retrieve(&key).await }
+            async move { inner.try_retrieve(&key).await }
         })
         .await
     }
@@ -137,6 +172,17 @@ where
         key: &Q,
         current_value: &V,
     ) -> Option<Self::Value> {
+        crate::legacy_lookup(
+            self.try_retrieve_with_hint(key, current_value).await,
+            "joined.revalidate",
+        )
+    }
+
+    async fn try_retrieve_with_hint<Q: Borrow<Self::Key> + Sync, V: Borrow<Self::Value> + Sync>(
+        &self,
+        key: &Q,
+        current_value: &V,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
         let key = key.borrow();
         self.coalesce(key, || {
             let (inner, key, hint) = (
@@ -144,7 +190,7 @@ where
                 key.clone(),
                 current_value.borrow().clone(),
             );
-            async move { inner.retrieve_with_hint(&key, &hint).await }
+            async move { inner.try_retrieve_with_hint(&key, &hint).await }
         })
         .await
     }
@@ -159,7 +205,7 @@ where
 /// calls wait for a slot, so a burst of cache misses can't overwhelm a source that can't take it.
 ///
 /// This limits calls, it doesn't remove redundant ones. Combine it with
-/// [`CoalescingSourceOfRecord`] to also avoid duplicate calls for the same key.
+/// [`JoinedSource`] to also avoid duplicate calls for the same key.
 pub struct ConcurrencyLimitedSourceOfRecord<Sor> {
     inner: Sor,
     permits: Semaphore,
@@ -191,7 +237,14 @@ where
     type Value = Sor::Value;
 
     async fn retrieve<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
-        self.limited(self.inner.retrieve(key)).await
+        crate::legacy_lookup(self.try_retrieve(key).await, "limited.retrieve")
+    }
+
+    async fn try_retrieve<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
+        self.limited(self.inner.try_retrieve(key)).await
     }
 
     async fn retrieve_with_hint<Q: Borrow<Self::Key> + Sync, V: Borrow<Self::Value> + Sync>(
@@ -199,7 +252,18 @@ where
         key: &Q,
         current_value: &V,
     ) -> Option<Self::Value> {
-        self.limited(self.inner.retrieve_with_hint(key, current_value))
+        crate::legacy_lookup(
+            self.try_retrieve_with_hint(key, current_value).await,
+            "limited.revalidate",
+        )
+    }
+
+    async fn try_retrieve_with_hint<Q: Borrow<Self::Key> + Sync, V: Borrow<Self::Value> + Sync>(
+        &self,
+        key: &Q,
+        current_value: &V,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
+        self.limited(self.inner.try_retrieve_with_hint(key, current_value))
             .await
     }
 
@@ -275,8 +339,8 @@ mod tests {
         }
     }
 
-    fn coalescing(source: CountingSource) -> CoalescingSourceOfRecord<'static, CountingSource> {
-        CoalescingSourceOfRecord::new(source)
+    fn coalescing(source: CountingSource) -> JoinedSource<'static, CountingSource> {
+        JoinedSource::new(source)
     }
 
     #[tokio::test]

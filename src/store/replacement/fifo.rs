@@ -298,7 +298,7 @@ mod tests {
         inner.expect_flush().once().returning(|| {
             vec![
                 Ok(1),
-                Err(Box::new(Error::other("flush")) as Box<dyn std::error::Error + Send>),
+                Err(Box::new(Error::other("flush")) as Box<dyn std::error::Error + Send + Sync>),
                 Ok(3),
             ]
             .into_iter()

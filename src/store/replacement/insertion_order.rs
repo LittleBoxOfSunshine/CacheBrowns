@@ -92,8 +92,16 @@ where
         self.store.get(key).await
     }
 
+    async fn try_get<Q: Borrow<Key> + Sync>(&self, key: &Q) -> CacheBrownsResult<Option<Value>> {
+        self.store.try_get(key).await
+    }
+
     async fn peek<Q: Borrow<Key> + Sync>(&self, key: &Q) -> Option<Value> {
         self.store.peek(key).await
+    }
+
+    async fn try_peek<Q: Borrow<Key> + Sync>(&self, key: &Q) -> CacheBrownsResult<Option<Value>> {
+        self.store.try_peek(key).await
     }
 
     async fn poke<Q: Borrow<Key> + Sync>(&self, key: &Q) {

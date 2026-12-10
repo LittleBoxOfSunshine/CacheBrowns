@@ -99,7 +99,16 @@ pub trait Store {
     /// the store is an LRU, calls to [`Store::get`] must induce the side effect of updating the usage
     /// order.
     async fn get<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value>;
-    // TODO: Consider result<option>
+
+    /// Like [`Store::get`], but distinguishes an operational failure from a missing record.
+    /// Fallible implementations should override this method; the default supports existing stores.
+    async fn try_get<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
+        let value = self.get(key);
+        async move { Ok(value.await) }
+    }
 
     /// Complement of [`Store::get`]. A [`Store::poke`] will cause the side effects of a read to occur without
     /// actually reading the data. Fetching unneeded data is wasteful in general, but in some cases
@@ -116,20 +125,21 @@ pub trait Store {
     /// tracking purposes.
     async fn peek<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value>;
 
-    /// Insert or update the key-value pair in the [`Store`]. This is infallible because the caller
-    /// can't do anything useful based on the underlying error coming from an unknown origin and
-    /// failures can be suppressed without impacting correctness. If [`Store::put`] fails, the system
-    /// remains in its prior state with stale or missing data. By definition, for the function to
-    /// have been called this state was valid and possible to continue from. The value can still be
-    /// retrieved, it's just happening with worse performance since the cache operation failed.
+    /// Fallible counterpart of [`Store::peek`], without read-side usage tracking.
+    async fn try_peek<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
+        let value = self.peek(key);
+        async move { Ok(value.await) }
+    }
+
+    /// Insert or update the key-value pair. Errors must be returned to the caller.
     ///
-    /// There isn't value in propagating the error up the call stack as [`Store::put`] calls happen as an
-    /// implementation detail of other operations.
-    ///
-    /// Instead, if you wish to track failures either:
-    /// 1. Happen as an implementation detail of the [`Store`] itself
-    /// 2. The [`Store`] should accept a callback that is invoked when failures occur
-    /// 3. Use composition to wrap a component with a fallible put concept where the error is recorded then suppressed to satisfy the [`Store`] trait.
+    /// Writes need not be transactional: an eviction or a lower-tier write may already have
+    /// succeeded. Implementations must keep bookkeeping consistent with those effects. Hydrators
+    /// may still return a freshly fetched canonical value when persistence fails, but report the
+    /// failure through tracing rather than making it invisible.
     async fn put(&mut self, key: Self::Key, value: Self::Value) -> CacheBrownsResult<()>;
 
     /// Update the key-value pair in the [`Store`], if they key is present. This serves 2 purposes:

@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{hydration::CacheLookupSuccess, source_of_record::SourceOfRecord};
+use crate::{CacheBrownsResult, hydration::CacheLookupSuccess, source_of_record::SourceOfRecord};
 
 /// Adds a freshness limit to a source in addition to its existing `is_valid` logic.
 ///
@@ -51,10 +51,17 @@ where
     type Value = TtlRecord<Sor::Value>;
 
     async fn retrieve<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
+        crate::legacy_lookup(self.try_retrieve(key).await, "ttl_source.retrieve")
+    }
+
+    async fn try_retrieve<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
         self.inner
-            .retrieve(key)
+            .try_retrieve(key)
             .await
-            .map(|value| self.wrap_in_ttl_record(value))
+            .map(|value| value.map(|value| self.wrap_in_ttl_record(value)))
     }
 
     async fn retrieve_with_hint<Q: Borrow<Self::Key> + Sync, V: Borrow<Self::Value> + Sync>(
@@ -62,10 +69,21 @@ where
         key: &Q,
         current_value: &V,
     ) -> Option<Self::Value> {
+        crate::legacy_lookup(
+            self.try_retrieve_with_hint(key, current_value).await,
+            "ttl_source.revalidate",
+        )
+    }
+
+    async fn try_retrieve_with_hint<Q: Borrow<Self::Key> + Sync, V: Borrow<Self::Value> + Sync>(
+        &self,
+        key: &Q,
+        current_value: &V,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
         self.inner
-            .retrieve_with_hint(key, &current_value.borrow().inner)
+            .try_retrieve_with_hint(key, &current_value.borrow().inner)
             .await
-            .map(|value| self.wrap_in_ttl_record(value))
+            .map(|value| value.map(|value| self.wrap_in_ttl_record(value)))
     }
 
     async fn is_valid(&self, key: &Self::Key, value: &Self::Value) -> bool {

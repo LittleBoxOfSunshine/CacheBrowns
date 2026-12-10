@@ -120,10 +120,23 @@ where
     type FlushResultIterator = std::vec::IntoIter<CacheBrownsResult<Self::Key>>;
 
     async fn get<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
-        let current_tier_value = self.inner.read().await.get(key).await;
+        crate::legacy_lookup(self.try_get(key).await, "tiered.get")
+    }
+
+    async fn try_get<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
+        let (current_tier_value, read_error) = match self.inner.read().await.try_get(key).await {
+            Ok(value) => (value, None),
+            Err(error) => {
+                crate::report_error("tiered.read", error.as_ref());
+                (None, Some(error))
+            }
+        };
 
         // Walk down tiers until value is found.
-        match current_tier_value {
+        Ok(match current_tier_value {
             Some(value) => {
                 // Tiers closer to top of stack are faster, so we want to exit early, but we need to
                 // apply the appropriate ripple mode effects first.
@@ -136,23 +149,31 @@ where
                 }
             }
             None => {
-                let lower_tier_value = self.next.read().await.get(key).await;
+                let lower_tier_value = self.next.read().await.try_get(key).await?;
                 match lower_tier_value {
-                    None => None,
+                    None => {
+                        if let Some(error) = read_error {
+                            return Err(error);
+                        }
+                        None
+                    }
                     Some(value) => {
                         // Best effort, there is no correctness issue we're just attempting to use
                         // the higher cache tier (i.e. self) for future reads.
-                        let _ = self
+                        if let Err(error) = self
                             .inner
                             .write()
                             .await
                             .put(key.borrow().clone(), value.clone())
-                            .await;
+                            .await
+                        {
+                            crate::report_error("tiered.promote", error.as_ref());
+                        }
                         Some(value)
                     }
                 }
             }
-        }
+        })
     }
 
     async fn poke<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) {
@@ -161,12 +182,25 @@ where
     }
 
     async fn peek<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
+        crate::legacy_lookup(self.try_peek(key).await, "tiered.peek")
+    }
+
+    async fn try_peek<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
         // We want to exit on the cheapest value, as it will match all the way down.
         // No side effects exist to consider, so no propagation is needed.
-        let value = self.inner.read().await.peek(key).await;
-        match value {
-            Some(_) => value,
-            None => self.next.read().await.peek(key).await,
+        match self.inner.read().await.try_peek(key).await {
+            Ok(Some(value)) => Ok(Some(value)),
+            Ok(None) => self.next.read().await.try_peek(key).await,
+            Err(error) => {
+                crate::report_error("tiered.peek", error.as_ref());
+                match self.next.read().await.try_peek(key).await? {
+                    Some(value) => Ok(Some(value)),
+                    None => Err(error),
+                }
+            }
         }
     }
 
@@ -252,8 +286,14 @@ where
     type FlushResultIterator = std::vec::IntoIter<CacheBrownsResult<Self::Key>>;
 
     async fn get<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
-        let lock = self.next.read().await;
-        lock.get(key).await.to_owned()
+        crate::legacy_lookup(self.try_get(key).await, "tiered.get")
+    }
+
+    async fn try_get<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
+        self.next.read().await.try_get(key).await
     }
 
     async fn poke<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) {
@@ -261,7 +301,14 @@ where
     }
 
     async fn peek<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
-        (*self.next.read().await).peek(key).await
+        crate::legacy_lookup(self.try_peek(key).await, "tiered.peek")
+    }
+
+    async fn try_peek<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
+        self.next.read().await.try_peek(key).await
     }
 
     async fn put(&mut self, key: Self::Key, value: Self::Value) -> CacheBrownsResult<()> {
@@ -765,7 +812,7 @@ mod tests {
         );
     }
 
-    fn failure() -> Box<dyn std::error::Error + Send> {
+    fn failure() -> Box<dyn std::error::Error + Send + Sync> {
         Box::new(std::io::Error::other("store failure"))
     }
 

@@ -26,6 +26,9 @@ pub enum CacheLookupFailure {
     /// Data was fetched, but the result is invalid.
     #[error("Data was fetched, but the result is invalid")]
     NotValid,
+    /// A source lookup failed rather than authoritatively returning no value.
+    #[error("Retrieval failed: {0}")]
+    Retrieval(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 #[derive(Clone)]
@@ -67,7 +70,12 @@ where
         &mut self,
         key: &Q,
     ) -> Result<CacheLookupSuccess<Value>, CacheLookupFailure> {
-        match self.hydrator.get(key).await {
+        match self
+            .hydrator
+            .try_get(key)
+            .await
+            .map_err(CacheLookupFailure::Retrieval)?
+        {
             None => Err(NotFound),
             Some(lookup_result) => {
                 if let CacheLookupSuccess::Stale(_) = &lookup_result {

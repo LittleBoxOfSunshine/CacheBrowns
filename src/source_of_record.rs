@@ -5,12 +5,17 @@ pub mod ttl;
 
 use std::{borrow::Borrow, future::Future};
 
+pub use concurrent::JoinedSource;
+
+use crate::CacheBrownsResult;
+
 /// The [`SourceOfRecord`] represents the real location of the data and the semantics of when it is
 /// considered valid or invalid. It is the "source of truth" for the cache to fetch accurate state
 /// from.
 ///
 /// It is the key trait for decoupling the application logic from the general purpose strategy
 /// implementations. Implementations can be composed to reuse and customize common implementations.
+/// Wrap a source in [`JoinedSource`] to share overlapping retrievals for the same key.
 #[trait_variant::make(Send + Sync)]
 pub trait SourceOfRecord {
     type Key: Clone + Send + Sync;
@@ -18,6 +23,15 @@ pub trait SourceOfRecord {
 
     /// Fetch the data from the source of record. This may or may not be a remote call.
     async fn retrieve<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value>;
+
+    /// Fallible retrieval. `Ok(None)` means no value; `Err` retains the operational cause.
+    /// Sources that can fail should override this method. The default supports legacy sources.
+    async fn try_retrieve<Q: Borrow<Self::Key> + Sync>(
+        &self,
+        key: &Q,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
+        async { Ok(self.retrieve(key).await) }
+    }
 
     /// Accepts current value if one exists in case it can be used for optimized load
     /// ex. If building an HTTP cache, and you receive a 304 response, replay the current value
@@ -28,6 +42,17 @@ pub trait SourceOfRecord {
     ) -> Option<Self::Value> {
         // Provide pass-through implementation for implementations with no current-value based optimization.
         async { self.retrieve(key).await }
+    }
+
+    /// Fallible hint-aware retrieval. Fallible sources should override this alongside
+    /// `try_retrieve`, forwarding to it when no hint-specific behavior is needed.
+    /// The default preserves legacy hint implementations, but cannot recover discarded causes.
+    async fn try_retrieve_with_hint<Q: Borrow<Self::Key> + Sync, V: Borrow<Self::Value> + Sync>(
+        &self,
+        key: &Q,
+        current_value: &V,
+    ) -> CacheBrownsResult<Option<Self::Value>> {
+        async { Ok(self.retrieve_with_hint(key, current_value).await) }
     }
 
     /// Batched version of [`SourceOfRecord::retrieve`]. Retrieves records in as few batches as
