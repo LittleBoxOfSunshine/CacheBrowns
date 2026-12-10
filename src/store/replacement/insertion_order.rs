@@ -18,8 +18,33 @@ where
     Value: Clone + Send + Sync,
     S: Store<Key = Key, Value = Value> + Send + Sync,
 {
+    /// Builds replacement metadata without deleting entries. Rejects oversized stores
+    /// with an error reporting the entry count and configured capacity.
+    ///
+    /// On error, the owned store is dropped; its destructor's behavior still applies.
     pub async fn new(max_capacity: NonZeroUsize, store: S) -> CacheBrownsResult<Self> {
-        let order = store.keys().await.collect();
+        Self::new_inner(max_capacity, store, false).await
+    }
+
+    /// Builds replacement metadata and deletes excess entries in eviction order:
+    /// from the start of the store's key iteration order for FIFO, or the end for LIFO.
+    /// This is not necessarily historical insertion order.
+    ///
+    /// A deletion failure is propagated without retrying. Previously deleted entries
+    /// remain absent, and the owned store is dropped on error.
+    pub async fn new_trimming(max_capacity: NonZeroUsize, store: S) -> CacheBrownsResult<Self> {
+        Self::new_inner(max_capacity, store, true).await
+    }
+
+    async fn new_inner(
+        max_capacity: NonZeroUsize,
+        store: S,
+        trim: bool,
+    ) -> CacheBrownsResult<Self> {
+        let order: VecDeque<Key> = store.keys().await.collect();
+        if !trim {
+            super::validate_initial_capacity(order.len(), max_capacity)?;
+        }
         let mut replacement = Self {
             store,
             order,
@@ -40,14 +65,13 @@ where
             self.order.back()
         } else {
             self.order.front()
-        };
-        if let Some(key) = victim.cloned() {
-            self.store.delete(&key).await?;
-            if NEWEST {
-                self.order.pop_back();
-            } else {
-                self.order.pop_front();
-            }
+        }
+        .expect("eviction requires a resident key");
+        self.store.delete(victim).await?;
+        if NEWEST {
+            self.order.pop_back();
+        } else {
+            self.order.pop_front();
         }
         Ok(())
     }

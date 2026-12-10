@@ -6,9 +6,16 @@
 /// order. Deleting and reinserting a key makes it newest. Read side effects are
 /// still forwarded to the wrapped store.
 ///
-/// Construction tracks existing keys in the wrapped store's iteration order and
-/// evicts oldest keys until capacity is met. This order is volatile; it does not
-/// recover historical insertion times from persistent stores.
+/// Insertion metadata is volatile. Construction tracks existing keys in the wrapped
+/// store's iteration order; historical insertion times are not recovered from
+/// persistent stores. `Self::new` rejects oversized stores. `Self::new_trimming`
+/// explicitly opts into deleting excess entries from the start of that order.
+///
+/// Both constructors take `(capacity: NonZeroUsize, store: S)` and are asynchronous.
+/// `new` reports the entry count and capacity on rejection without deleting entries.
+/// If `new_trimming` fails during deletion, previously deleted entries remain absent.
+/// On either constructor's failure, the owned store is dropped; its destructor's
+/// behavior still applies.
 ///
 /// Eviction happens before insertion. If eviction fails, insertion is not attempted.
 /// If insertion then fails, a successfully evicted entry remains absent. Metadata
@@ -16,7 +23,8 @@
 /// retrying. The wrapped store must not mutate on a failed operation.
 ///
 /// Membership checks and explicit removals take linear time in capacity; eviction
-/// and appending insertion metadata take constant time. No read-side locking is needed.
+/// and appending insertion metadata take constant and amortized constant time,
+/// respectively. No read-side locking is needed.
 pub type FifoReplacement<Key, Value, S> =
     super::insertion_order::InsertionOrder<Key, Value, S, false>;
 
@@ -33,6 +41,40 @@ mod tests {
 
     fn capacity(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).unwrap()
+    }
+
+    #[tokio::test]
+    async fn new_rejects_oversized_store_without_deleting_entries() {
+        let mut inner = MockStore::new();
+        inner
+            .expect_keys()
+            .once()
+            .returning(|| vec![&1, &2, &3].into_iter());
+        let result = FifoReplacement::new(capacity(2), MockStoreWrapper::new(inner)).await;
+        let error = result.err().expect("oversized store must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "Store contains 3 entries, exceeding capacity 2"
+        );
+    }
+
+    #[test_case::test_case(0)]
+    #[test_case::test_case(1)]
+    #[test_case::test_case(2)]
+    #[tokio::test]
+    async fn new_accepts_stores_at_or_below_capacity(count: usize) {
+        let mut inner = MockStore::new();
+        inner.expect_keys().once().returning(move || {
+            vec![&1, &2]
+                .into_iter()
+                .take(count)
+                .collect::<Vec<_>>()
+                .into_iter()
+        });
+        let store = FifoReplacement::new(capacity(2), MockStoreWrapper::new(inner))
+            .await
+            .unwrap();
+        assert_eq!(store.keys().await.collect::<Vec<_>>(), vec![1, 2][..count]);
     }
 
     #[tokio::test]
@@ -106,7 +148,7 @@ mod tests {
                 .in_sequence(&mut sequence)
                 .returning(move |_| Ok(Some(key)));
         }
-        let store = FifoReplacement::new(capacity(2), MockStoreWrapper::new(inner))
+        let store = FifoReplacement::new_trimming(capacity(2), MockStoreWrapper::new(inner))
             .await
             .unwrap();
         assert_eq!(store.keys().await.collect::<Vec<_>>(), vec![3, 4]);
@@ -118,14 +160,22 @@ mod tests {
         inner
             .expect_keys()
             .once()
-            .returning(|| vec![&1, &2].into_iter());
+            .returning(|| vec![&1, &2, &3].into_iter());
+        let mut sequence = mockall::Sequence::new();
         inner
             .expect_delete()
             .withf(|k| *k == 1)
             .once()
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(Some(1)));
+        inner
+            .expect_delete()
+            .withf(|k| *k == 2)
+            .once()
+            .in_sequence(&mut sequence)
             .returning(|_| Err(Box::new(Error::other("delete"))));
         assert!(
-            FifoReplacement::new(capacity(1), MockStoreWrapper::new(inner))
+            FifoReplacement::new_trimming(capacity(1), MockStoreWrapper::new(inner))
                 .await
                 .is_err()
         );
