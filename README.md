@@ -27,35 +27,6 @@ powering Azure IMDS and Azure Boost.
 See the [docs.rs page](https://docs.rs/cache_browns/latest/cache_browns/) for full details. This README focuses on the
 theory behind the project.
 
-### Segmented LRU replacement
-
-`SlruReplacement` wraps any `Store` with probationary and protected LRU segments.
-New entries enter probationary; reads and pokes promote entries to protected.
-Protected overflow demotes its oldest entry back to probationary, and capacity
-eviction removes the oldest probationary entry.
-
-```rust
-use std::num::NonZeroUsize;
-use cache_browns::store::{memory::MemoryStore, replacement::slru::SlruReplacement};
-
-# async fn example() -> cache_browns::CacheBrownsResult<()> {
-let store = SlruReplacement::new(
-    NonZeroUsize::new(100).unwrap(), // total capacity
-    80,                            // protected capacity (must be less than total)
-    MemoryStore::<String, String>::new(),
-).await?;
-# Ok(())
-# }
-```
-
-Successful overwrites count as hits; `peek` and `update` leave usage unchanged.
-A protected capacity of zero gives ordinary LRU behavior. Usage metadata is
-in-memory only, with linear-time queue lookups; pre-existing store entries start
-in probationary. `SlruReplacement::new(total, protected, store).await?` rejects
-oversized stores without deleting entries. Use
-`SlruReplacement::new_trimming(total, protected, store).await?` to opt into
-evicting excess entries during construction.
-
 ## Background
 
 This is a condensed discussion. Blog posts with more detail will come in the future.
