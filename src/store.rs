@@ -30,6 +30,15 @@ pub mod tiered;
 /// 3. Failures can occur. You must ensure that consistency is maintained throughout the stack.
 /// 4. The store may be volatile or best-effort persistent. If you are maintaining associated state (index, count, etc.) on top of the store you must check for pre-existing data at construction time.
 ///
+/// Construction should not silently trim valid pre-existing data to satisfy a capacity limit.
+/// When feasible, implementors should offer both a non-trimming constructor (such as `new`) that
+/// rejects oversized stores and an explicitly named trimming constructor (such as `new_trimming`)
+/// that evicts excess entries. Successful construction should satisfy the configured capacity.
+/// Document the trimming order, whether a failure can leave earlier evictions applied, and what
+/// happens to an owned underlying store on construction failure, including any destructor effects.
+/// This concerns startup trimming; normal capacity-driven eviction during use is still expected
+/// for replacement strategies.
+///
 /// Implicitly, there exists the notion of 3 kinds of stores:
 ///
 /// 1. `Pure Store` - Isn't managing or consider other stores

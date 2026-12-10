@@ -4,15 +4,16 @@ use std::{borrow::Borrow, num::NonZeroUsize, vec};
 
 use crate::{CacheBrownsResult, store::Store};
 
-/// A capacity-limited [`Store`] that evicts the newest resident insertion before
+/// A capacity-limited [`Store`] that evicts the newest most recently inserted key before
 /// admitting a new key. The incoming key is not its own eviction victim.
 ///
 /// Reads, overwrites, and updates preserve insertion order. Deleting and reinserting
 /// a key makes it newest. Read side effects are forwarded to the wrapped store.
 ///
 /// Insertion metadata is volatile. Construction tracks existing keys in the wrapped
-/// store's iteration order, removing entries from the end until capacity is met;
-/// historical insertion times are not recovered from persistent stores.
+/// store's iteration order; historical insertion times are not recovered from
+/// persistent stores. [`Self::new`] rejects oversized stores. [`Self::new_trimming`]
+/// explicitly opts into deleting excess entries during construction.
 ///
 /// Eviction failures abort insertion. If insertion subsequently fails, an already
 /// evicted entry remains absent. Metadata changes only after successful writes or
@@ -37,8 +38,32 @@ where
     Value: Clone + Send + Sync,
     S: Store<Key = Key, Value = Value> + Send + Sync,
 {
+    /// Builds replacement metadata without deleting entries. Rejects oversized stores
+    /// with an error reporting the entry count and configured capacity.
+    ///
+    /// On error, the owned store is dropped; its destructor's behavior still applies.
     pub async fn new(max_capacity: NonZeroUsize, store: S) -> CacheBrownsResult<Self> {
-        let order = store.keys().await.collect();
+        Self::new_inner(max_capacity, store, false).await
+    }
+
+    /// Builds replacement metadata and deletes excess entries from the end of the
+    /// store's key iteration order, not necessarily historical insertion order.
+    ///
+    /// A deletion failure is propagated without retrying. Previously deleted entries
+    /// remain absent, and the owned store is dropped on error.
+    pub async fn new_trimming(max_capacity: NonZeroUsize, store: S) -> CacheBrownsResult<Self> {
+        Self::new_inner(max_capacity, store, true).await
+    }
+
+    async fn new_inner(
+        max_capacity: NonZeroUsize,
+        store: S,
+        trim: bool,
+    ) -> CacheBrownsResult<Self> {
+        let order: Vec<Key> = store.keys().await.collect();
+        if !trim {
+            super::validate_initial_capacity(order.len(), max_capacity)?;
+        }
         let mut replacement = Self {
             store,
             order,
@@ -149,6 +174,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_rejects_oversized_store_without_deleting_entries() {
+        let mut inner = MockStore::new();
+        inner
+            .expect_keys()
+            .once()
+            .returning(|| vec![&1, &2, &3].into_iter());
+        let result = LifoReplacement::new(capacity(2), MockStoreWrapper::new(inner)).await;
+        let error = result.err().expect("oversized store must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "Store contains 3 entries, exceeding capacity 2"
+        );
+    }
+
+    #[test_case::test_case(0)]
+    #[test_case::test_case(1)]
+    #[test_case::test_case(2)]
+    #[tokio::test]
+    async fn new_accepts_stores_at_or_below_capacity(count: usize) {
+        let mut inner = MockStore::new();
+        inner.expect_keys().once().returning(move || {
+            vec![&1, &2]
+                .into_iter()
+                .take(count)
+                .collect::<Vec<_>>()
+                .into_iter()
+        });
+        let store = LifoReplacement::new(capacity(2), MockStoreWrapper::new(inner))
+            .await
+            .unwrap();
+        assert_eq!(store.keys().await.collect::<Vec<_>>(), vec![1, 2][..count]);
+    }
+
+    #[tokio::test]
     async fn evicts_newest_resident_without_reordering_on_reads_or_updates() {
         let mut store = LifoReplacement::new(capacity(3), MemoryStore::new())
             .await
@@ -223,7 +282,7 @@ mod tests {
                 .in_sequence(&mut sequence)
                 .returning(move |_| Ok(Some(key)));
         }
-        let store = LifoReplacement::new(capacity(2), MockStoreWrapper::new(inner))
+        let store = LifoReplacement::new_trimming(capacity(2), MockStoreWrapper::new(inner))
             .await
             .unwrap();
         assert_eq!(store.keys().await.collect::<Vec<_>>(), vec![1, 2]);
@@ -235,14 +294,22 @@ mod tests {
         inner
             .expect_keys()
             .once()
-            .returning(|| vec![&1, &2].into_iter());
+            .returning(|| vec![&1, &2, &3].into_iter());
+        let mut sequence = mockall::Sequence::new();
+        inner
+            .expect_delete()
+            .withf(|k| *k == 3)
+            .once()
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(Some(3)));
         inner
             .expect_delete()
             .withf(|k| *k == 2)
             .once()
+            .in_sequence(&mut sequence)
             .returning(|_| Err(Box::new(Error::other("delete"))));
         assert!(
-            LifoReplacement::new(capacity(1), MockStoreWrapper::new(inner))
+            LifoReplacement::new_trimming(capacity(1), MockStoreWrapper::new(inner))
                 .await
                 .is_err()
         );

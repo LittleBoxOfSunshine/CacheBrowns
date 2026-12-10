@@ -128,7 +128,32 @@ where
     Value: Clone + Send + Sync,
     S: Store<Key = Key, Value = Value>,
 {
+    /// Builds usage metadata without deleting entries. Rejects oversized stores
+    /// with an error reporting the entry count and configured capacity.
+    ///
+    /// On error, the owned store is dropped; its destructor's behavior still applies.
     pub async fn new(max_capacity: NonZeroUsize, store: S) -> CacheBrownsResult<Self> {
+        Self::new_inner(max_capacity, store, false).await
+    }
+
+    /// Builds usage metadata and deletes excess entries from the beginning of the
+    /// store's key iteration order, not necessarily historical usage order.
+    ///
+    /// A deletion failure is propagated without retrying. Previously deleted entries
+    /// remain absent, and the owned store is dropped on error.
+    pub async fn new_trimming(max_capacity: NonZeroUsize, store: S) -> CacheBrownsResult<Self> {
+        Self::new_inner(max_capacity, store, true).await
+    }
+
+    async fn new_inner(
+        max_capacity: NonZeroUsize,
+        store: S,
+        trim: bool,
+    ) -> CacheBrownsResult<Self> {
+        let keys: Vec<Key> = store.keys().await.collect();
+        if !trim {
+            super::validate_initial_capacity(keys.len(), max_capacity)?;
+        }
         let mut lru = Self {
             store,
             index: RefCell::new(HashMap::new()),
@@ -144,8 +169,8 @@ where
 
         // If the data store is non-volatile, there might already be data present. Iterate through
         // the values to build out an arbitrary usage order.
-        for key in lru.store.keys().await {
-            lru.add_to_usage_order(key.clone());
+        for key in keys {
+            lru.add_to_usage_order(key);
         }
 
         lru.remove_excess_entries().await?;
@@ -707,6 +732,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_rejects_oversized_store_without_deleting_entries() {
+        let mut inner = MockStore::new();
+        inner
+            .expect_keys()
+            .once()
+            .returning(|| vec![&1, &2, &3].into_iter());
+        let result =
+            LruReplacement::new(NonZeroUsize::new(2).unwrap(), MockStoreWrapper::new(inner)).await;
+        let error = result.err().expect("oversized store must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "Store contains 3 entries, exceeding capacity 2"
+        );
+    }
+
+    #[test_case(0)]
+    #[test_case(1)]
+    #[test_case(2)]
+    #[tokio::test]
+    async fn new_accepts_stores_at_or_below_capacity(count: usize) {
+        let mut inner = MockStore::new();
+        inner.expect_keys().once().returning(move || {
+            vec![&1, &2]
+                .into_iter()
+                .take(count)
+                .collect::<Vec<_>>()
+                .into_iter()
+        });
+        let store =
+            LruReplacement::new(NonZeroUsize::new(2).unwrap(), MockStoreWrapper::new(inner))
+                .await
+                .unwrap();
+        let mut keys = store.keys().await.collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(keys, vec![1, 2][..count]);
+    }
+
+    #[tokio::test]
     async fn store_has_initial_data_index_build() {
         let mut store = MemoryStore::new();
         store.put(0, 1).await.unwrap();
@@ -731,7 +794,7 @@ mod tests {
         store.put(2, 1).await.unwrap();
         store.put(4, 1).await.unwrap();
 
-        let store = LruReplacement::new(NonZeroUsize::new(2).unwrap(), store)
+        let store = LruReplacement::new_trimming(NonZeroUsize::new(2).unwrap(), store)
             .await
             .unwrap();
 
@@ -748,10 +811,28 @@ mod tests {
 
     #[tokio::test]
     async fn store_has_too_much_initial_data_purge_fails() {
+        let mut inner = MockStore::new();
+        inner
+            .expect_keys()
+            .once()
+            .returning(|| vec![&1, &2, &3].into_iter());
+        let mut sequence = mockall::Sequence::new();
+        inner
+            .expect_delete()
+            .withf(|k| *k == 1)
+            .once()
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(Some(1)));
+        inner
+            .expect_delete()
+            .withf(|k| *k == 2)
+            .once()
+            .in_sequence(&mut sequence)
+            .returning(|_| Err(Box::new(std::io::Error::other("delete"))));
         assert!(
-            LruReplacement::new(
+            LruReplacement::new_trimming(
                 NonZeroUsize::new(1).unwrap(),
-                FailingMemoryStore::new_with_n_items(3)
+                MockStoreWrapper::new(inner)
             )
             .await
             .is_err()
@@ -859,16 +940,6 @@ mod tests {
     impl FailingMemoryStore {
         fn new() -> Self {
             Self { vec: vec![] }
-        }
-
-        fn new_with_n_items(n: u32) -> Self {
-            let mut vec = Vec::with_capacity(n as usize);
-
-            for i in 0..n {
-                vec.push(i);
-            }
-
-            Self { vec }
         }
     }
 
