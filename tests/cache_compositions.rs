@@ -15,9 +15,9 @@ use cache_browns::{
     hydration::{CacheLookupSuccess, Hydrator, pull::PullHydrator},
     managed_cache::{CacheLookupFailure, InvalidCacheEntryBehavior, ManagedCache},
     source_of_record::{
-        JoinedSource, SourceOfRecord,
-        concurrent::ConcurrencyLimitedSourceOfRecord,
-        http::{HttpDataSourceOfRecord, HttpFetcher},
+        SourceOfRecord,
+        concurrent::{CoalescingSourceOfRecord, ConcurrencyLimitedSourceOfRecord},
+        http::{FetchResponse, HttpDataSourceOfRecord, HttpFetcher},
     },
     store::{
         Store,
@@ -77,7 +77,7 @@ fn capacity(size: usize) -> NonZeroUsize {
 #[tokio::test]
 async fn cloned_cache_services_join_misses_and_limit_distinct_keys() {
     let upstream = Upstream::default();
-    let source = JoinedSource::new(ConcurrencyLimitedSourceOfRecord::new(
+    let source = CoalescingSourceOfRecord::new(ConcurrencyLimitedSourceOfRecord::new(
         upstream.clone(),
         capacity(1),
     ));
@@ -189,7 +189,7 @@ async fn stale_policy_survives_tier_promotion_and_recovers_after_outage(
     )
     .tier(MemoryStore::new());
     let mut cache = ManagedCache::new(
-        PullHydrator::new(store, JoinedSource::new(upstream.clone())),
+        PullHydrator::new(store, CoalescingSourceOfRecord::new(upstream.clone())),
         behavior,
     );
     assert_eq!(
@@ -292,15 +292,18 @@ impl HttpFetcher for HttpUpstream {
         )
     }
 
-    async fn fetch(&self, request: Request<()>) -> Option<HttpReply> {
+    async fn fetch(&self, request: Request<()>) -> Option<FetchResponse<(), String>> {
         self.requests.lock().unwrap().push(request);
-        Some(
-            self.replies
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("unexpected HTTP call"),
-        )
+        let (response, body) = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected HTTP call");
+        match body {
+            Some(value) => Some(FetchResponse::Modified { response, value }),
+            None => Some(FetchResponse::NotModified { response }),
+        }
     }
 }
 
@@ -318,7 +321,7 @@ async fn http_revalidation_through_tiers_preserves_stale_body_and_renews_on_304(
             .unwrap(),
     )
     .tier(MemoryStore::new());
-    let source = JoinedSource::new(HttpDataSourceOfRecord::new(upstream.clone()));
+    let source = CoalescingSourceOfRecord::new(HttpDataSourceOfRecord::new(upstream.clone()));
     let hydrator = PullHydrator::new(store, source);
 
     assert!(matches!(
