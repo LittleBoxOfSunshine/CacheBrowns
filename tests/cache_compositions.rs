@@ -140,7 +140,7 @@ async fn multithreaded_clones_share_overlapping_retrievals(refresh: bool) {
             store.put(1, Value(0)).await.unwrap();
         }
         let mut cache = ManagedCache::new(
-            PullHydrator::new(store, JoinedSource::new(upstream.clone())),
+            PullHydrator::new(store, CoalescingSourceOfRecord::new(upstream.clone())),
             InvalidCacheEntryBehavior::ReturnNotValid,
         );
         let started = Arc::new(Semaphore::new(0));
@@ -181,7 +181,7 @@ async fn multithreaded_clones_share_overlapping_retrievals(refresh: bool) {
 async fn multithreaded_tiered_cache_limits_sources_and_shares_mutations() {
     timeout(Duration::from_secs(10), async {
         let upstream = GatedUpstream::new();
-        let source = JoinedSource::new(ConcurrencyLimitedSourceOfRecord::new(
+        let source = CoalescingSourceOfRecord::new(ConcurrencyLimitedSourceOfRecord::new(
             upstream.clone(),
             capacity(3),
         ));
