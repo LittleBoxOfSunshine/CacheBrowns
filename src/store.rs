@@ -32,12 +32,12 @@ pub mod tiered;
 /// pulled out into a distinct trait. See this blog post for a detailed explanation.
 ///
 /// # Considerations for [`Store`] Implementors
-/// 
+///
 /// 1. No thread safety is guaranteed. This can harm performance, so it is optional for implementors.
 /// 2. [`Store`] objects can be composed / layered and may have usage tracking (e.g. Replacement algorithms).
 /// 3. Failures can occur. You must ensure that consistency is maintained throughout the stack.
 /// 4. The store may be volatile or best-effort persistent. If you are maintaining associated state (index, count, etc.) on top of the store you must check for pre-existing data at construction time.
-/// 
+///
 /// ## Construction of Replacement Layers
 ///
 /// Construction should not silently trim valid pre-existing data to satisfy a capacity limit.
