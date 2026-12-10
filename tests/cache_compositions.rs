@@ -1,9 +1,12 @@
 //! Composition tests use real cache components, substituting only the upstream service.
+//! Multithreaded cases gate upstream completion until every spawned request has been polled.
 
 use std::{
     borrow::Borrow,
     collections::VecDeque,
+    future::{Future, poll_fn},
     num::NonZeroUsize,
+    pin::pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
@@ -28,7 +31,11 @@ use cache_browns::{
 };
 use http::{Request, Response};
 use test_case::test_case;
-use tokio::task::yield_now;
+use tokio::{
+    sync::Semaphore,
+    task::{JoinSet, yield_now},
+    time::timeout,
+};
 use tower_service::Service;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +79,178 @@ impl SourceOfRecord for Upstream {
 
 fn capacity(size: usize) -> NonZeroUsize {
     NonZeroUsize::new(size).unwrap()
+}
+
+#[derive(Clone)]
+struct GatedUpstream {
+    state: Upstream,
+    release: Arc<Semaphore>,
+}
+
+impl GatedUpstream {
+    fn new() -> Self {
+        Self {
+            state: Upstream::default(),
+            release: Arc::new(Semaphore::new(0)),
+        }
+    }
+}
+
+impl SourceOfRecord for GatedUpstream {
+    type Key = u32;
+    type Value = Value;
+
+    async fn retrieve<Q: Borrow<u32> + Sync>(&self, key: &Q) -> Option<Value> {
+        self.state.calls.fetch_add(1, SeqCst);
+        let running = self.state.running.fetch_add(1, SeqCst) + 1;
+        self.state.max_running.fetch_max(running, SeqCst);
+        self.release.acquire().await.unwrap().forget();
+        self.state.running.fetch_sub(1, SeqCst);
+        Some(Value(*key.borrow()))
+    }
+
+    async fn is_valid(&self, key: &u32, value: &Value) -> bool {
+        self.state.is_valid(key, value).await
+    }
+}
+
+async fn signal_after_first_poll<F: Future>(request: F, started: Arc<Semaphore>) -> F::Output {
+    let mut request = pin!(request);
+    let mut signalled = false;
+    poll_fn(|cx| {
+        let result = request.as_mut().poll(cx);
+        if !signalled {
+            assert!(result.is_pending(), "upstream must still be gated");
+            started.add_permits(1);
+            signalled = true;
+        }
+        result
+    })
+    .await
+}
+
+#[test_case(false; "joined_misses")]
+#[test_case(true; "joined_stale_refreshes")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multithreaded_clones_share_overlapping_retrievals(refresh: bool) {
+    timeout(Duration::from_secs(10), async {
+        let upstream = GatedUpstream::new();
+        let mut store = MemoryStore::new();
+        if refresh {
+            store.put(1, Value(0)).await.unwrap();
+        }
+        let mut cache = ManagedCache::new(
+            PullHydrator::new(store, CoalescingSourceOfRecord::new(upstream.clone())),
+            InvalidCacheEntryBehavior::ReturnNotValid,
+        );
+        let started = Arc::new(Semaphore::new(0));
+        let mut requests = JoinSet::new();
+        for _ in 0..16 {
+            let mut clone = cache.clone();
+            let started = started.clone();
+            requests.spawn(async move { signal_after_first_poll(clone.call(1), started).await });
+        }
+
+        started.acquire_many(16).await.unwrap().forget();
+        assert_eq!(1, upstream.state.calls.load(SeqCst));
+        // Let duplicate source calls finish too, so a regression fails rather than deadlocks.
+        upstream.release.add_permits(16);
+        while let Some(result) = requests.join_next().await {
+            assert_eq!(
+                if refresh {
+                    CacheLookupSuccess::Refresh(Value(1))
+                } else {
+                    CacheLookupSuccess::Miss(Value(1))
+                },
+                result.unwrap().unwrap()
+            );
+        }
+        assert_eq!(1, upstream.state.calls.load(SeqCst));
+        assert_eq!(1, upstream.state.max_running.load(SeqCst));
+        assert_eq!(
+            CacheLookupSuccess::Hit(Value(1)),
+            cache.get(&1).await.unwrap()
+        );
+        assert_eq!(1, upstream.state.calls.load(SeqCst));
+    })
+    .await
+    .expect("overlapping cache requests must complete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multithreaded_tiered_cache_limits_sources_and_shares_mutations() {
+    timeout(Duration::from_secs(10), async {
+        let upstream = GatedUpstream::new();
+        let source = CoalescingSourceOfRecord::new(ConcurrencyLimitedSourceOfRecord::new(
+            upstream.clone(),
+            capacity(3),
+        ));
+        let store = TieredStore::new(
+            RippleMode::Unified,
+            LruReplacement::new(capacity(2), MemoryStore::new())
+                .await
+                .unwrap(),
+        )
+        .tier(MemoryStore::new());
+        let mut cache = ManagedCache::new(
+            PullHydrator::new(store, source),
+            InvalidCacheEntryBehavior::ReturnNotValid,
+        );
+        let started = Arc::new(Semaphore::new(0));
+        let mut requests = JoinSet::new();
+        for key in 1..=16 {
+            let mut clone = cache.clone();
+            let started = started.clone();
+            requests.spawn(async move {
+                let result = signal_after_first_poll(clone.call(key), started).await;
+                assert_eq!(CacheLookupSuccess::Miss(Value(key)), result.unwrap());
+            });
+        }
+
+        started.acquire_many(16).await.unwrap().forget();
+        assert_eq!(3, upstream.state.calls.load(SeqCst));
+        assert_eq!(3, upstream.state.running.load(SeqCst));
+        upstream.release.add_permits(16);
+        while let Some(result) = requests.join_next().await {
+            result.unwrap();
+        }
+        assert_eq!(16, upstream.state.calls.load(SeqCst));
+        assert_eq!(3, upstream.state.max_running.load(SeqCst));
+        assert_eq!(0, upstream.state.running.load(SeqCst));
+
+        for key in 1..=16 {
+            let mut clone = cache.clone();
+            requests.spawn(async move {
+                assert_eq!(
+                    CacheLookupSuccess::Hit(Value(key)),
+                    clone.call(key).await.unwrap()
+                );
+                if key % 2 == 0 {
+                    clone.stop_tracking(&key).await.unwrap();
+                }
+            });
+        }
+        while let Some(result) = requests.join_next().await {
+            result.unwrap();
+        }
+        assert_eq!(16, upstream.state.calls.load(SeqCst));
+        let mut flushed: Vec<_> = cache.clone().flush().await.map(Result::unwrap).collect();
+        flushed.sort_unstable();
+        flushed.dedup();
+        assert_eq!((1..=16).step_by(2).collect::<Vec<_>>(), flushed);
+        assert_eq!(0, cache.flush().await.count());
+
+        upstream.release.add_permits(2);
+        for key in [1, 2] {
+            assert_eq!(
+                CacheLookupSuccess::Miss(Value(key)),
+                cache.get(&key).await.unwrap()
+            );
+        }
+        assert_eq!(18, upstream.state.calls.load(SeqCst));
+    })
+    .await
+    .expect("concurrent tiered cache operations must complete");
 }
 
 #[tokio::test]
