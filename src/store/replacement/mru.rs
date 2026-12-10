@@ -18,9 +18,16 @@ use crate::{CacheBrownsResult, store::Store};
 /// in both layers.
 ///
 /// Construction indexes existing keys in their iteration order, treating the last
-/// key as most recent, and evicts from that end until within capacity. This order
-/// is arbitrary if the inner iterator is unordered. Recency is memory-only and
-/// is not restored across restarts. Mutate the inner store only through this wrapper.
+/// key as most recent. [`Self::new`] rejects oversized stores without deleting entries;
+/// [`Self::new_trimming`] explicitly opts into evicting from that end until within
+/// capacity. This order is arbitrary if the inner iterator is unordered. Recency is
+/// memory-only and is not restored across restarts. Mutate the inner store only
+/// through this wrapper.
+///
+/// Both constructors take `(capacity: NonZeroUsize, store: S)` and are asynchronous.
+/// `new` reports the entry count and capacity on rejection. If `new_trimming` fails
+/// during deletion, previously deleted entries remain absent. On either constructor's
+/// failure, the owned store is dropped; its destructor's behavior still applies.
 ///
 /// Errors are propagated without retrying. Failed writes/removals do not change
 /// recency. An eviction that succeeds before a failed insertion stays deleted:
@@ -63,7 +70,28 @@ where
     Value: Clone + Send + Sync,
     S: Store<Key = Key, Value = Value>,
 {
+    /// Builds recency metadata without deleting entries. Rejects oversized stores
+    /// with an error reporting the entry count and configured capacity.
+    ///
+    /// On error, the owned store is dropped; its destructor's behavior still applies.
     pub async fn new(max_capacity: NonZeroUsize, store: S) -> CacheBrownsResult<Self> {
+        Self::new_inner(max_capacity, store, false).await
+    }
+
+    /// Builds recency metadata and deletes excess entries from the end of the
+    /// store's key iteration order, which is not necessarily historical usage order.
+    ///
+    /// A deletion failure is propagated without retrying. Previously deleted entries
+    /// remain absent, and the owned store is dropped on error.
+    pub async fn new_trimming(max_capacity: NonZeroUsize, store: S) -> CacheBrownsResult<Self> {
+        Self::new_inner(max_capacity, store, true).await
+    }
+
+    async fn new_inner(
+        max_capacity: NonZeroUsize,
+        store: S,
+        trim: bool,
+    ) -> CacheBrownsResult<Self> {
         let mut mru = Self {
             store,
             usage: Mutex::new(VecDeque::new()),
@@ -71,6 +99,9 @@ where
         };
         for key in mru.store.keys().await {
             mru.touch(&key);
+        }
+        if !trim {
+            super::validate_initial_capacity(mru.order().len(), max_capacity)?;
         }
         while mru.order().len() > max_capacity.get() {
             mru.evict_most_recent().await?;
@@ -224,6 +255,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_rejects_oversized_store_without_deleting_entries() {
+        let mut mock = MockStore::new();
+        mock.expect_keys()
+            .once()
+            .returning(|| vec![&1, &2, &3].into_iter());
+        let result = MruReplacement::new(capacity(2), MockStoreWrapper::new(mock)).await;
+        let error = result.err().expect("oversized store must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "Store contains 3 entries, exceeding capacity 2"
+        );
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[tokio::test]
+    #[test_case(0, false)]
+    #[test_case(1, false)]
+    #[test_case(2, false)]
+    #[test_case(0, true)]
+    #[test_case(1, true)]
+    #[test_case(2, true)]
+    async fn constructors_accept_stores_at_or_below_capacity(count: usize, trim: bool) {
+        let mut mock = MockStore::new();
+        mock.expect_keys().once().returning(move || {
+            vec![&1, &2]
+                .into_iter()
+                .take(count)
+                .collect::<Vec<_>>()
+                .into_iter()
+        });
+        let store = MockStoreWrapper::new(mock);
+        let mru = if trim {
+            MruReplacement::new_trimming(capacity(2), store).await
+        } else {
+            MruReplacement::new(capacity(2), store).await
+        }
+        .unwrap();
+        assert_eq!(*mru.order(), VecDeque::from(vec![1, 2][..count].to_vec()));
+    }
+
+    #[tokio::test]
     #[test_case("get", 1)]
     #[test_case("poke", 1)]
     #[test_case("put", 1)]
@@ -294,7 +369,9 @@ mod tests {
             inner.put(key, key * 10).await.unwrap();
         }
         let order: Vec<_> = inner.keys().await.collect();
-        let mut mru = MruReplacement::new(capacity(2), inner).await.unwrap();
+        let mut mru = MruReplacement::new_trimming(capacity(2), inner)
+            .await
+            .unwrap();
         assert_eq!(mru.keys().await.count(), 2);
         for key in &order[..2] {
             assert!(mru.contains(key).await);
@@ -305,19 +382,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn constructor_propagates_eviction_failure_without_retry() {
+    #[test_case(false; "first_eviction")]
+    #[test_case(true; "after_successful_eviction")]
+    async fn constructor_propagates_eviction_failure_without_retry(partial: bool) {
         let mut mock = MockStore::new();
         mock.expect_keys()
             .once()
-            .returning(|| vec![&1, &2].into_iter());
+            .returning(|| vec![&1, &2, &3].into_iter());
+        let mut sequence = mockall::Sequence::new();
+        if partial {
+            mock.expect_delete()
+                .with(eq(3))
+                .once()
+                .in_sequence(&mut sequence)
+                .returning(|_| Ok(Some(3)));
+        }
         mock.expect_delete()
-            .with(eq(2))
+            .with(eq(if partial { 2 } else { 3 }))
             .once()
+            .in_sequence(&mut sequence)
             .returning(|_| failure());
-        assert!(
-            MruReplacement::new(capacity(1), MockStoreWrapper::new(mock))
-                .await
-                .is_err()
+        let result = MruReplacement::new_trimming(capacity(1), MockStoreWrapper::new(mock)).await;
+        assert_eq!(
+            result.err().expect("eviction must fail").to_string(),
+            "injected failure"
         );
     }
 
