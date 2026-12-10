@@ -29,3 +29,4 @@ mockall = "0.15.0"
 tempdir = "0.3.7"
 test-case = "3.4.1"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }

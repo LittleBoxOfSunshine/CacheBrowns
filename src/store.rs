@@ -7,12 +7,15 @@ pub mod memory;
 pub mod replacement;
 pub mod tiered;
 
-// TODO: Demonstrate integration with fast external store like: https://crates.io/crates/scc
-// TODO: Add link for blog post
-
 /// A [`Store`] is the base layer of a [`ManagedCache`][`crate::managed_cache::ManagedCache`] that
 /// handles the storage of data. The actual representation of the underlying data is arbitrary, and
 /// higher layers must consider that when working with the underlying data.
+///
+/// Implicitly, there are 3 different categories of stores:
+///
+/// 1. `Pure Store` - Isn't managing or consider other stores
+/// 2. `Replacement` - Composes another store to provide data management. Why [`Store::peek`] is needed.
+/// 3. `Composite Store` - Combines multiple pure stores and/or replacements. Why [`Store::poke`] is needed.
 ///
 /// It should *never* be possible for a store to enter a non-recoverable, corrupted state as a
 /// result of its internal logic. This doesn't mean its operations are infallible, it just means
@@ -23,36 +26,40 @@ pub mod tiered;
 /// 1. Fault when it is constructed, with an optional mechanism provided to force a purge to recover.
 /// 2. Perform a best-effort rehydration, where invalid records are dropped and reported to the caller.
 ///
-/// Considerations for instance owners include:
+/// There isn't a great way to encode these differences into the type system. The [`Store::peek`] and
+/// [`Store::poke`] functions aren't needed for pure stores. A pure store can always impl [`Store::peek`] as
+/// [`Store::get`] and [`Store::poke`] as a no-op. We want maximum flexibility in composition, so these cant be
+/// pulled out into a distinct trait. See this blog post for a detailed explanation.
+///
+/// # Considerations for [`Store`] Implementors
 ///
 /// 1. No thread safety is guaranteed. This can harm performance, so it is optional for implementors.
 /// 2. [`Store`] objects can be composed / layered and may have usage tracking (e.g. Replacement algorithms).
 /// 3. Failures can occur. You must ensure that consistency is maintained throughout the stack.
 /// 4. The store may be volatile or best-effort persistent. If you are maintaining associated state (index, count, etc.) on top of the store you must check for pre-existing data at construction time.
 ///
-/// Implicitly, there exists the notion of 3 kinds of stores:
+/// ## Construction of Replacement Layers
 ///
-/// 1. `Pure Store` - Isn't managing or consider other stores
-/// 2. `Replacement` - Composes another store to provide data management. Why [`Store::peek`] is needed.
-/// 3. `Composite Store` - Combines multiple pure stores and/or replacements. Why [`Store::poke`] is needed.
-///
-/// There isn't a great way to encode these differences into the type system. The [`Store::peek`] and
-/// [`Store::poke`] functions aren't needed for pure stores. A pure store can always impl [`Store::peek`] as
-/// [`Store::get`] and [`Store::poke`] as a no-op. We want maximum flexibility in composition, so these cant be
-/// pulled out into a distinct trait. See this blog post for a detailed explanation.
+/// Construction should not silently trim valid pre-existing data to satisfy a capacity limit.
+/// When feasible, implementors should offer both a non-trimming constructor (such as `new`) that
+/// rejects oversized stores and an explicitly named trimming constructor (such as `new_trimming`)
+/// that evicts excess entries.
 ///
 /// ## Replacement and Thread Safety
 ///
 /// Replacement layers pose a trade-off for the design. The distinction between a Replacement and
 /// a Pure Store is that `get` potentially has side effects, meaning interior mutability.
 ///
-/// ### All functions mutable
+///
+/// #### All functions mutable
+///
 /// If we make `get` mutable, we preclude hydrators from making optimizations on internal locking. We
 /// can't avoid that by continuing to bubble up thread safety responsibility either because it leaks
 /// aspects of the behaviors we are trying to abstract away in the first place and because it
 /// precludes yet more optimization.
 ///
 /// ### A `Replacement` trait
+///
 /// Making distinct traits doesn't work well, because there's no place in code where we'd ever want
 /// to restrict users from injecting Replacement strategies. If we require it everywhere, it's just
 /// alternative semantics. An identity Replacement struct would have to be used to wrap Basic Stores
@@ -68,22 +75,13 @@ pub mod tiered;
 /// additional boilerplate for them to contend with.
 ///
 /// ### Interior Mutability
+///
 /// With interior mutability, the `get` call itself can continue to be read only, with the write
 /// aspects handled internally. This is very attractive, because we're not leaking the side effects
 /// into the trait. Additionally, this can be done quite performantly, especially if we are willing
 /// to accept relaxed ordering for very closely timed events. By leveraging queues internally, at
 /// most the queue operation has an interior critical section. The [`Lru`][`crate::store::replacement::lru::LruReplacement`]
 /// implementation leverages this approach.
-///
-/// In the prototype build we've elected for this option. It's the cleanest, most flexible, and the
-/// least code. These are all important qualities for rapid iteration and time to market. Given this
-/// project is experimental, we believe real world usage is the best way to figure out what's best.
-/// Additionally, if it turns out the dedicated Replacement trait approach, or another, ends up
-/// being the case having a substantial amount of real world usage would justify the additional
-/// investment required.
-///
-/// In the end, the overhead here is extremely small, especially in the async context. This isn't
-/// going to make or break the implementation in either direction.
 #[trait_variant::make(Send)]
 pub trait Store {
     type Key: Clone + Send + Sync;

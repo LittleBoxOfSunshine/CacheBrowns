@@ -603,6 +603,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_pass_does_not_prevent_later_hydration_and_refresh() {
+        bounded(async {
+            let polling = manual_polling(
+                MemoryStore::from(HashMap::new()),
+                GatedSource {
+                    retrieve_gate: None,
+                    refresh_gate: None,
+                    refresh_value: Some(11),
+                },
+            );
+
+            poll_once(&polling).await;
+            assert_eq!(polling.get(&1).await, Some(CacheLookupSuccess::Miss(10)));
+            poll_once(&polling).await;
+            assert_eq!(polling.get(&1).await, Some(CacheLookupSuccess::Hit(11)));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failed_retrieval_or_update_does_not_skip_remaining_keys() {
+        bounded(async {
+            let mut store = MockStore::new();
+            store
+                .expect_keys()
+                .once()
+                .returning(|| vec![&1, &2, &3].into_iter());
+            store.expect_peek().times(3).returning(|key| Some(key * 10));
+            store
+                .expect_update()
+                .once()
+                .with(eq(2), eq(21))
+                .returning(|_, _| Err(Box::new(std::io::Error::other("update failed"))));
+            store
+                .expect_update()
+                .once()
+                .with(eq(3), eq(31))
+                .returning(|_, _| Ok(()));
+            let mut source = MockSor::new();
+            source
+                .expect_retrieve_with_hint()
+                .once()
+                .with(eq(1), eq(10))
+                .return_const(None);
+            source
+                .expect_retrieve_with_hint()
+                .once()
+                .with(eq(2), eq(20))
+                .return_const(Some(21));
+            source
+                .expect_retrieve_with_hint()
+                .once()
+                .with(eq(3), eq(30))
+                .return_const(Some(31));
+
+            let polling = manual_polling(MockStoreWrapper::new(store), MockSorWrapper::new(source));
+            poll_once(&polling).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn flush_forwards_partial_results() {
         let mut store = MockStore::new();
         store.expect_flush().once().returning(|| {

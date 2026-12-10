@@ -18,6 +18,7 @@ use cache_browns::{
     source_of_record::{
         SourceOfRecord,
         concurrent::{ConcurrencyLimitedSourceOfRecord, JoinedSource},
+        ttl::TtlSourceOfRecord,
     },
     store::{
         Store,
@@ -26,7 +27,10 @@ use cache_browns::{
             DiscreteFileStoreVolatile, JsonDiscreteFileSerializerDeserializer,
         },
         memory::MemoryStore,
-        replacement::{lru::LruReplacement, ttl::TtlReplacement},
+        replacement::{
+            fifo::FifoReplacement, lifo::LifoReplacement, lru::LruReplacement, mru::MruReplacement,
+            ttl::TtlReplacement,
+        },
         tiered::{RippleMode, TieredStore},
     },
 };
@@ -287,6 +291,29 @@ async fn destructor_cleanup_failures_are_reported_without_panicking() {
 }
 
 #[tokio::test]
+async fn ttl_source_preserves_retrieval_and_revalidation_failures() {
+    let inner = CanonicalSource::new(10);
+    let source = TtlSourceOfRecord::new(Duration::from_secs(60), inner.clone());
+    let hint = source.try_retrieve(&1).await.unwrap().unwrap();
+    inner.fails.store(true, Ordering::SeqCst);
+    for result in [
+        source.try_retrieve(&1).await,
+        source.try_retrieve_with_hint(&1, &hint).await,
+    ] {
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    inner.fails.store(false, Ordering::SeqCst);
+    assert_eq!(
+        source.try_retrieve(&1).await.unwrap().unwrap().into_inner(),
+        Value(10)
+    );
+}
+
+#[tokio::test]
 async fn fallible_reads_keep_their_cause_through_replacement_and_tier_layers() {
     let inner = FaultStore::default();
     let mut ttl = TtlReplacement::new(Duration::from_secs(60), inner.clone())
@@ -296,7 +323,16 @@ async fn fallible_reads_keep_their_cause_through_replacement_and_tier_layers() {
     let lru = LruReplacement::new(NonZeroUsize::new(2).unwrap(), ttl)
         .await
         .unwrap();
-    let tiers = TieredStore::new(RippleMode::ShortCircuit, lru).tier(MemoryStore::new());
+    let fifo = FifoReplacement::new(NonZeroUsize::new(2).unwrap(), lru)
+        .await
+        .unwrap();
+    let lifo = LifoReplacement::new(NonZeroUsize::new(2).unwrap(), fifo)
+        .await
+        .unwrap();
+    let mru = MruReplacement::new(NonZeroUsize::new(2).unwrap(), lifo)
+        .await
+        .unwrap();
+    let tiers = TieredStore::new(RippleMode::ShortCircuit, mru).tier(MemoryStore::new());
     inner.fail_read.store(true, Ordering::SeqCst);
     for result in [tiers.try_get(&1).await, tiers.try_peek(&1).await] {
         let error = result.unwrap_err();

@@ -1,6 +1,8 @@
 use std::{
     borrow::Borrow,
     future::Future,
+    hash::Hash,
+    num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -10,8 +12,10 @@ use thiserror::Error;
 
 use crate::{
     CacheBrownsResult,
-    hydration::{CacheLookupSuccess, Hydrator},
+    hydration::{CacheLookupSuccess, Hydrator, pull::PullHydrator},
     managed_cache::CacheLookupFailure::NotFound,
+    source_of_record::SourceOfRecord,
+    store::{memory::MemoryStore, replacement::lru::LruReplacement},
 };
 
 #[derive(Error, Debug)]
@@ -51,7 +55,7 @@ impl<H> Clone for ManagedCache<H> {
 
 impl<Key, Value, H> ManagedCache<H>
 where
-    Value: From<CacheLookupSuccess<Value>> + Clone,
+    Value: Clone,
     H: Hydrator<Key = Key, Value = Value>,
 {
     pub fn new(hydrator: H, when_invalid: InvalidCacheEntryBehavior) -> Self {
@@ -116,10 +120,54 @@ where
     }
 }
 
+impl<Key, Value, Sor> ManagedCache<PullHydrator<MemoryStore<Key, Value>, Sor>>
+where
+    Key: Clone + Eq + Hash + Send + Sync,
+    Value: Clone + Send + Sync,
+    Sor: SourceOfRecord<Key = Key, Value = Value>,
+{
+    /// Creates an unbounded, in-memory read-through cache.
+    ///
+    /// Missing and invalid entries are fetched on demand from `data_source`. Choose
+    /// `when_invalid` explicitly to control whether stale values may be returned when
+    /// refreshing fails. Use [`Self::stop_tracking`] to release keys that are no longer
+    /// relevant, or [`ManagedCache::lru_memory`] to bound the number of cached entries.
+    pub fn memory(data_source: Sor, when_invalid: InvalidCacheEntryBehavior) -> Self {
+        Self::new(
+            PullHydrator::new(MemoryStore::new(), data_source),
+            when_invalid,
+        )
+    }
+}
+
+impl<Key, Value, Sor>
+    ManagedCache<PullHydrator<LruReplacement<Key, Value, MemoryStore<Key, Value>>, Sor>>
+where
+    Key: Clone + Eq + Hash + Send + Sync,
+    Value: Clone + Send + Sync,
+    Sor: SourceOfRecord<Key = Key, Value = Value>,
+{
+    /// Creates an in-memory read-through cache bounded by least-recently-used eviction.
+    ///
+    /// `max_capacity` limits the number of entries, not their size in bytes. Validity
+    /// remains the responsibility of `data_source`; eviction does not determine freshness.
+    pub async fn lru_memory(
+        max_capacity: NonZeroUsize,
+        data_source: Sor,
+        when_invalid: InvalidCacheEntryBehavior,
+    ) -> CacheBrownsResult<Self> {
+        let store = LruReplacement::new(max_capacity, MemoryStore::new()).await?;
+        Ok(Self::new(
+            PullHydrator::new(store, data_source),
+            when_invalid,
+        ))
+    }
+}
+
 impl<Key, Value, H> tower_service::Service<Key> for ManagedCache<H>
 where
     Key: Clone + Send + Sync + 'static,
-    Value: From<CacheLookupSuccess<Value>> + Clone,
+    Value: Clone,
     H: Hydrator<Key = Key, Value = Value> + Sync + 'static,
 {
     type Response = CacheLookupSuccess<Value>;
@@ -137,5 +185,113 @@ where
         let mut cache = (*self).clone();
 
         Box::pin(async move { cache.get(&req).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::*;
+
+    struct Source {
+        online: Arc<AtomicBool>,
+        valid: Arc<AtomicBool>,
+    }
+
+    impl SourceOfRecord for Source {
+        type Key = i32;
+        type Value = i32;
+
+        async fn retrieve<Q: Borrow<i32> + Sync>(&self, key: &Q) -> Option<i32> {
+            self.online
+                .load(Ordering::SeqCst)
+                .then(|| *key.borrow() * 10)
+        }
+
+        async fn is_valid(&self, _key: &i32, _value: &i32) -> bool {
+            self.valid.load(Ordering::SeqCst)
+        }
+    }
+
+    fn source() -> Source {
+        Source {
+            online: Arc::new(AtomicBool::new(true)),
+            valid: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_fetches_hits_and_honors_stale_policy() {
+        for policy in [
+            InvalidCacheEntryBehavior::ReturnNotValid,
+            InvalidCacheEntryBehavior::ReturnStale,
+        ] {
+            let source = source();
+            let online = source.online.clone();
+            let valid = source.valid.clone();
+            let mut cache = ManagedCache::memory(source, policy.clone());
+
+            assert_eq!(cache.get(&1).await.unwrap(), CacheLookupSuccess::Miss(10));
+            online.store(false, Ordering::SeqCst);
+            assert_eq!(cache.get(&1).await.unwrap(), CacheLookupSuccess::Hit(10));
+            assert!(matches!(
+                cache.get(&2).await,
+                Err(CacheLookupFailure::NotFound)
+            ));
+
+            valid.store(false, Ordering::SeqCst);
+            match policy {
+                InvalidCacheEntryBehavior::ReturnNotValid => {
+                    assert!(matches!(
+                        cache.get(&1).await,
+                        Err(CacheLookupFailure::NotValid)
+                    ));
+                }
+                InvalidCacheEntryBehavior::ReturnStale => {
+                    assert_eq!(cache.get(&1).await.unwrap(), CacheLookupSuccess::Stale(10));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lru_memory_evicts_least_recently_read_entry() {
+        let mut cache = ManagedCache::lru_memory(
+            NonZeroUsize::new(2).unwrap(),
+            source(),
+            InvalidCacheEntryBehavior::ReturnNotValid,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(cache.get(&1).await.unwrap(), CacheLookupSuccess::Miss(10));
+        assert_eq!(cache.get(&2).await.unwrap(), CacheLookupSuccess::Miss(20));
+        assert_eq!(cache.get(&1).await.unwrap(), CacheLookupSuccess::Hit(10));
+        assert_eq!(cache.get(&3).await.unwrap(), CacheLookupSuccess::Miss(30));
+        assert_eq!(cache.get(&1).await.unwrap(), CacheLookupSuccess::Hit(10));
+        assert_eq!(cache.get(&2).await.unwrap(), CacheLookupSuccess::Miss(20));
+    }
+
+    #[tokio::test]
+    async fn memory_supports_service_and_explicit_cleanup() {
+        let mut cache = ManagedCache::memory(source(), InvalidCacheEntryBehavior::ReturnNotValid);
+
+        assert_eq!(
+            tower_service::Service::call(&mut cache, 1).await.unwrap(),
+            CacheLookupSuccess::Miss(10),
+        );
+        cache.stop_tracking(&1).await.unwrap();
+        assert_eq!(cache.get(&1).await.unwrap(), CacheLookupSuccess::Miss(10));
+        let removed = cache
+            .flush()
+            .await
+            .collect::<CacheBrownsResult<Vec<_>>>()
+            .unwrap();
+        assert_eq!(removed, vec![1]);
+        assert_eq!(cache.get(&1).await.unwrap(), CacheLookupSuccess::Miss(10));
     }
 }
