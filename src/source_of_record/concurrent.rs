@@ -1,9 +1,3 @@
-//! Generic [`SourceOfRecord`] wrappers that control how many calls reach the wrapped source.
-//!
-//! Hydrators deliberately don't prevent parallel or redundant calls; these wrappers are where that
-//! policy lives. They compose. Put [`JoinedSource`] outermost so that callers waiting
-//! on a shared call don't hold a [`ConcurrencyLimitedSourceOfRecord`] permit.
-
 use std::{
     borrow::Borrow,
     collections::HashMap,
@@ -42,14 +36,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// If the caller driving a shared call is dropped, another waiter resumes the same future.
 /// Dropping all callers cancels the future; no background task is spawned.
-pub struct JoinedSource<'a, Sor: SourceOfRecord> {
+///
+/// Hydrators deliberately don't prevent parallel or redundant calls. Put
+/// [`CoalescingSourceOfRecord`] as the outermost layer so that callers waiting on a shared call
+/// don't hold a [`ConcurrencyLimitedSourceOfRecord`] permit.
+pub struct CoalescingSourceOfRecord<'a, Sor: SourceOfRecord> {
     inner: Arc<Sor>,
     in_flight: Flights<'a, Sor::Key, Sor::Value>,
 }
 
-pub use JoinedSource as CoalescingSourceOfRecord;
-
-impl<Sor: SourceOfRecord> JoinedSource<'_, Sor> {
+impl<Sor: SourceOfRecord> CoalescingSourceOfRecord<'_, Sor> {
     pub fn new(inner: Sor) -> Self {
         Self {
             inner: Arc::new(inner),
@@ -58,7 +54,7 @@ impl<Sor: SourceOfRecord> JoinedSource<'_, Sor> {
     }
 }
 
-impl<'a, Sor> JoinedSource<'a, Sor>
+impl<'a, Sor> CoalescingSourceOfRecord<'a, Sor>
 where
     Sor: SourceOfRecord,
     Sor::Key: Eq + Hash,
@@ -118,7 +114,7 @@ impl<Key: Eq + Hash, Value> Drop for Departure<'_, '_, Key, Value> {
     }
 }
 
-impl<'a, Sor> SourceOfRecord for JoinedSource<'a, Sor>
+impl<'a, Sor> SourceOfRecord for CoalescingSourceOfRecord<'a, Sor>
 where
     Sor: SourceOfRecord + 'a,
     Sor::Key: Eq + Hash + 'a,
@@ -163,7 +159,7 @@ where
 /// calls wait for a slot, so a burst of cache misses can't overwhelm a source that can't take it.
 ///
 /// This limits calls, it doesn't remove redundant ones. Combine it with
-/// [`JoinedSource`] to also avoid duplicate calls for the same key.
+/// [`CoalescingSourceOfRecord`] to also avoid duplicate calls for the same key.
 pub struct ConcurrencyLimitedSourceOfRecord<Sor> {
     inner: Sor,
     permits: Semaphore,
@@ -279,8 +275,8 @@ mod tests {
         }
     }
 
-    fn coalescing(source: CountingSource) -> JoinedSource<'static, CountingSource> {
-        JoinedSource::new(source)
+    fn coalescing(source: CountingSource) -> CoalescingSourceOfRecord<'static, CountingSource> {
+        CoalescingSourceOfRecord::new(source)
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@ use std::{
     borrow::Borrow,
     collections::{BTreeMap, HashMap},
     hash::Hash,
+    ops::Bound::{Excluded, Unbounded},
     time::{Duration, Instant},
     vec,
 };
@@ -10,11 +11,14 @@ use itertools::Itertools;
 
 use crate::{CacheBrownsResult, store::Store};
 
-type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
-
 /// Implements a time to live replacement strategy on top of an arbitrary data store. An entry is
-/// served only for `ttl` after it was last written. Afterwards it behaves as if it were absent,
-/// so a read can't be satisfied with data older than the limit.
+/// served only for `ttl` after it was last written. Expiration immediately hides the entry from
+/// reads, but does not immediately delete its data: storage is reclaimed lazily, as described
+/// below.
+//
+/// Unlike a validity check, this makes the entry unavailable even as a stale fallback. If you are
+/// looking for a generic implementation of TTL with regard to *staleness* rather than with regard
+/// to replacement (i.e. eviction form a cache), use [`TtlSourceOfRecord`][crate::source_of_record::ttl::TtlSourceOfRecord].
 ///
 /// Writes are [`Store::put`] and [`Store::update`]. Reads, including [`Store::get`], do not extend
 /// an entry's life. Because a hydrator calls [`Store::update`] each time it confirms an entry with
@@ -23,31 +27,38 @@ type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
 ///
 /// ## Volatility
 ///
-/// Write times are held in memory. Data already present in a non-volatile store therefore has an
-/// unknown age and can't be trusted to be within the limit, so [`TtlReplacement::new`] deletes it.
-/// Use [`super::lru::LruReplacement`] if rehydrating existing data matters more than bounding its
-/// age.
+/// Write times are held in memory. Instant is an opaque reading from a monotonic clock, not a
+/// timestamp with a defined epoch. Rust supports comparing instants within a running process,
+/// but provides no portable way to serialize one and reconstruct it after restart.
 ///
 /// ## Reclaiming space
 ///
 /// Expired entries are never served, but they're only removed from the underlying store when
-/// something reclaims them. [`Store::put`] reclaims expired entries before writing, and
-/// [`TtlReplacement::purge_expired`] can be called directly, for example from a timer.
+/// something reclaims them. [`Store::put`] and [`Store::update`] reclaim expired entries before
+/// writing, including updates whose target is expired or missing. Cleanup failures do not fail
+/// the write; failed deletions remain tracked for the next purge. Call
+/// [`TtlReplacement::purge_expired`] to inspect cleanup outcomes explicitly.
+///
+/// A read-only workload can retain expired data indefinitely. Consider using a background task
+/// to periodically call [`TtlReplacement::purge_expired`] in this case or more generally if more
+/// aggressive and/or minimum guaranteed frequency of reclamation is required.
 ///
 /// Time is measured with [`Instant`], so it isn't affected by changes to the system clock.
-pub struct TtlReplacement<Key, Value, S>
+pub struct TtlReplacement<Key, Value, S, C = fn() -> Instant>
 where
     Key: Eq + Hash + Send + Sync,
     S: Store<Key = Key, Value = Value>,
 {
     store: S,
     ttl: Duration,
-    clock: Clock,
+    clock: C,
     // When each live key was last written, and the same information ordered oldest first so that
     // reclaiming expired entries only visits entries that are actually expired. The sequence
     // number keeps entries written at the same instant distinct.
     written: HashMap<Key, (Instant, u64)>,
     expiry_order: BTreeMap<(Instant, u64), Key>,
+    /// Breaks ties between writes at the same instant so expiry index entries cannot overwrite
+    /// one another.
     sequence: u64,
 }
 
@@ -60,10 +71,23 @@ where
     /// Wraps `store`, deleting anything it already holds because its age is unknown. Fails if that
     /// data can't be deleted.
     pub async fn new(ttl: Duration, store: S) -> CacheBrownsResult<Self> {
-        Self::with_clock(ttl, store, Box::new(Instant::now)).await
+        Self::with_clock(ttl, store, Instant::now).await
     }
+}
 
-    async fn with_clock(ttl: Duration, store: S, clock: Clock) -> CacheBrownsResult<Self> {
+impl<Key, Value, S, C> TtlReplacement<Key, Value, S, C>
+where
+    Key: Eq + Hash + Clone + Send + Sync,
+    Value: Clone + Send + Sync,
+    S: Store<Key = Key, Value = Value> + Send + Sync,
+    C: Fn() -> Instant + Send + Sync,
+{
+    /// Wraps `store` using a custom clock, deleting anything it already holds because its age is
+    /// unknown. Fails if that data can't be deleted.
+    ///
+    /// The clock must return nondecreasing [`Instant`] values. A controllable clock allows tests
+    /// to advance time without waiting for real time to pass.
+    pub async fn with_clock(ttl: Duration, store: S, clock: C) -> CacheBrownsResult<Self> {
         let mut replacement = Self {
             store,
             ttl,
@@ -73,9 +97,8 @@ where
             sequence: 0,
         };
 
-        let existing: Vec<Key> = replacement.store.keys().await.collect();
-        for key in existing {
-            replacement.store.delete(&key).await?;
+        for result in replacement.store.flush().await {
+            result?;
         }
 
         Ok(replacement)
@@ -83,27 +106,46 @@ where
 
     /// Deletes every expired entry from the underlying store and returns the outcome for each key.
     /// An entry that couldn't be deleted is never served, and is retried by the next purge.
+    /// A failed deletion does not prevent attempts to delete the remaining expired entries.
     pub async fn purge_expired(&mut self) -> Vec<CacheBrownsResult<Key>> {
-        let now = (self.clock)();
-        let expired = self
-            .expiry_order
-            .iter()
-            .take_while(|((written_at, _), _)| self.is_expired(*written_at, now))
-            .map(|(_, key)| key.clone())
-            .collect_vec();
+        let mut results = Vec::new();
+        self.purge_expired_with(|result| results.push(result)).await;
+        results
+    }
 
-        let mut results = Vec::with_capacity(expired.len());
-        for key in expired {
-            results.push(match self.store.delete(&key).await {
+    /// Reclaims space before writes without allocating a results vector. Cleanup failures are
+    /// intentionally ignored: expired entries remain hidden and tracked for retry, so a failed
+    /// deletion must not prevent a write.
+    async fn purge_expired_untracked_results(&mut self) {
+        self.purge_expired_with(|_| {}).await;
+    }
+
+    /// Shared purge implementation. Do not call directly; use [`Self::purge_expired`] to collect
+    /// outcomes or [`Self::purge_expired_untracked_results`] for cleanup before writes.
+    async fn purge_expired_with(
+        &mut self,
+        mut on_result: impl FnMut(CacheBrownsResult<Key>) + Send,
+    ) {
+        let now = (self.clock)();
+        let mut lower_bound = Unbounded;
+        while let Some((&stamp, key)) = self.expiry_order.range((lower_bound, Unbounded)).next() {
+            if !self.is_expired(stamp.0, now) {
+                break;
+            }
+            lower_bound = Excluded(stamp);
+
+            on_result(match self.store.delete(key).await {
                 Ok(_) => {
-                    self.untrack(&key);
+                    let key = self
+                        .expiry_order
+                        .remove(&stamp)
+                        .expect("entry remains tracked until deletion succeeds");
+                    self.written.remove(&key);
                     Ok(key)
                 }
                 Err(e) => Err(e),
             });
         }
-
-        results
     }
 
     fn is_expired(&self, written_at: Instant, now: Instant) -> bool {
@@ -132,11 +174,12 @@ where
     }
 }
 
-impl<Key, Value, S> Store for TtlReplacement<Key, Value, S>
+impl<Key, Value, S, C> Store for TtlReplacement<Key, Value, S, C>
 where
     Key: Eq + Hash + Clone + Send + Sync,
     Value: Clone + Send + Sync,
     S: Store<Key = Key, Value = Value> + Send + Sync,
+    C: Fn() -> Instant + Send + Sync,
 {
     type Key = Key;
     type Value = Value;
@@ -170,6 +213,8 @@ where
     }
 
     async fn update(&mut self, key: Self::Key, value: Self::Value) -> CacheBrownsResult<()> {
+        self.purge_expired_untracked_results().await;
+
         // An expired entry is absent, and updating must not bring it back.
         if !self.is_live(&key) {
             return Ok(());
@@ -181,8 +226,7 @@ where
     }
 
     async fn put(&mut self, key: Self::Key, value: Self::Value) -> CacheBrownsResult<()> {
-        // Expired entries are never served, so failing to reclaim them must not fail the write.
-        let _ = self.purge_expired().await;
+        self.purge_expired_untracked_results().await;
 
         self.store.put(key.clone(), value).await?;
         self.track(key);
@@ -286,15 +330,17 @@ mod tests {
             self.elapsed_ms.fetch_add(ms, SeqCst);
         }
 
-        fn boxed(&self) -> super::Clock {
-            let clock = self.clone();
-            Box::new(move || clock.start + Duration::from_millis(clock.elapsed_ms.load(SeqCst)))
+        fn into_fn(self) -> impl Fn() -> Instant + Send + Sync {
+            move || self.start + Duration::from_millis(self.elapsed_ms.load(SeqCst))
         }
     }
 
-    async fn ttl_store() -> (TtlReplacement<u32, u32, MemoryStore<u32, u32>>, TestClock) {
+    async fn ttl_store() -> (
+        TtlReplacement<u32, u32, MemoryStore<u32, u32>, impl Fn() -> Instant + Send + Sync>,
+        TestClock,
+    ) {
         let clock = TestClock::new();
-        let store = TtlReplacement::with_clock(TTL, MemoryStore::new(), clock.boxed())
+        let store = TtlReplacement::with_clock(TTL, MemoryStore::new(), clock.clone().into_fn())
             .await
             .unwrap();
         (store, clock)
@@ -302,17 +348,21 @@ mod tests {
 
     async fn mock_ttl_store(
         mock: MockStore,
-    ) -> (TtlReplacement<i32, i32, MockStoreWrapper>, TestClock) {
+    ) -> (
+        TtlReplacement<i32, i32, MockStoreWrapper, impl Fn() -> Instant + Send + Sync>,
+        TestClock,
+    ) {
         let clock = TestClock::new();
-        let store = TtlReplacement::with_clock(TTL, MockStoreWrapper::new(mock), clock.boxed())
-            .await
-            .unwrap();
+        let store =
+            TtlReplacement::with_clock(TTL, MockStoreWrapper::new(mock), clock.clone().into_fn())
+                .await
+                .unwrap();
         (store, clock)
     }
 
     fn empty_mock() -> MockStore {
         let mut mock = MockStore::new();
-        mock.expect_keys().returning(|| vec![].into_iter());
+        mock.expect_flush().once().returning(|| vec![].into_iter());
         mock
     }
 
@@ -387,8 +437,28 @@ mod tests {
 
         assert_eq!(None, store.get(&1).await);
         assert_eq!(None, store.get(&2).await);
-        assert_eq!(Some(10), store.store.peek(&1).await);
+        assert!(!store.store.contains(&1).await);
         assert!(!store.store.contains(&2).await);
+    }
+
+    #[tokio::test]
+    async fn update_reclaims_expired_entries_even_when_target_is_missing() {
+        let (mut store, clock) = ttl_store().await;
+        store.put(1, 10).await.unwrap();
+        clock.advance_ms(60);
+        store.put(2, 20).await.unwrap();
+        clock.advance_ms(40);
+
+        store.update(2, 21).await.unwrap();
+
+        assert!(!store.store.contains(&1).await);
+        assert_eq!(Some(21), store.get(&2).await);
+
+        clock.advance_ms(100);
+        store.update(3, 30).await.unwrap();
+
+        assert!(!store.store.contains(&2).await);
+        assert!(!store.store.contains(&3).await);
     }
 
     #[tokio::test]
@@ -483,6 +553,75 @@ mod tests {
         store.put(2, 20).await.unwrap();
 
         assert!(store.contains(&2).await);
+    }
+
+    #[tokio::test]
+    async fn update_succeeds_even_if_reclaiming_fails_and_keeps_failed_entries_tracked() {
+        let mut mock = empty_mock();
+        mock.expect_put().times(2).returning(|_, _| Ok(()));
+        mock.expect_update()
+            .once()
+            .with(eq(2), eq(21))
+            .returning(|_, _| Ok(()));
+        let mut sequence = Sequence::new();
+        mock.expect_delete()
+            .once()
+            .with(eq(1))
+            .in_sequence(&mut sequence)
+            .returning(|_| Err(failure()));
+        mock.expect_delete()
+            .once()
+            .with(eq(1))
+            .in_sequence(&mut sequence)
+            .returning(|key| Ok(Some(*key)));
+        let (mut store, clock) = mock_ttl_store(mock).await;
+        store.put(1, 10).await.unwrap();
+        clock.advance_ms(60);
+        store.put(2, 20).await.unwrap();
+        clock.advance_ms(40);
+
+        store.update(2, 21).await.unwrap();
+
+        assert!(store.contains(&2).await);
+        assert!(!store.contains(&1).await);
+        assert_eq!(
+            vec![1],
+            store
+                .purge_expired()
+                .await
+                .into_iter()
+                .map(Result::unwrap)
+                .collect_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_continues_after_failure_for_entries_with_the_same_timestamp() {
+        let mut mock = empty_mock();
+        mock.expect_put().times(2).returning(|_, _| Ok(()));
+        let mut sequence = Sequence::new();
+        mock.expect_delete()
+            .once()
+            .with(eq(1))
+            .in_sequence(&mut sequence)
+            .returning(|_| Err(failure()));
+        mock.expect_delete()
+            .once()
+            .with(eq(2))
+            .in_sequence(&mut sequence)
+            .returning(|key| Ok(Some(*key)));
+        let (mut store, clock) = mock_ttl_store(mock).await;
+        store.put(1, 10).await.unwrap();
+        store.put(2, 20).await.unwrap();
+        clock.advance_ms(100);
+
+        let results = store.purge_expired().await;
+
+        assert_eq!(2, results.len());
+        assert!(results[0].is_err());
+        assert_eq!(2, *results[1].as_ref().unwrap());
+        assert!(store.written.contains_key(&1));
+        assert!(!store.written.contains_key(&2));
     }
 
     #[tokio::test]
@@ -615,8 +754,9 @@ mod tests {
     #[tokio::test]
     async fn construction_fails_if_existing_data_cannot_be_deleted() {
         let mut mock = MockStore::new();
-        mock.expect_keys().returning(|| vec![&1].into_iter());
-        mock.expect_delete().returning(|_| Err(failure()));
+        mock.expect_flush()
+            .once()
+            .returning(|| vec![Ok(1), Err(failure()), Ok(3)].into_iter());
 
         let result = TtlReplacement::new(TTL, MockStoreWrapper::new(mock)).await;
 
@@ -637,7 +777,7 @@ mod tests {
     #[tokio::test]
     async fn expired_entries_are_hydrated_again() {
         let clock = TestClock::new();
-        let store = TtlReplacement::with_clock(TTL, MemoryStore::new(), clock.boxed())
+        let store = TtlReplacement::with_clock(TTL, MemoryStore::new(), clock.clone().into_fn())
             .await
             .unwrap();
         let mut source = MockSor::new();
