@@ -314,6 +314,9 @@ where
 
     async fn poke<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) {
         self.store.poke(key).await;
+        if self.store.contains(key).await {
+            self.mark_as_most_recent(key);
+        }
     }
 
     async fn peek<Q: Borrow<Self::Key> + Sync>(&self, key: &Q) -> Option<Self::Value> {
@@ -481,6 +484,36 @@ mod tests {
         assert_key_is_most_recent(&store, 1);
         store.get(&0).await;
         assert_key_is_most_recent(&store, 0);
+    }
+
+    #[tokio::test]
+    async fn poke_protects_the_touched_entry_from_eviction() {
+        let mut store = lru(2).await;
+        store.put(0, 10).await.unwrap();
+        store.put(1, 20).await.unwrap();
+
+        store.poke(&0).await;
+        store.put(2, 30).await.unwrap();
+
+        assert_eq!(Some(10), store.peek(&0).await);
+        assert_eq!(None, store.peek(&1).await);
+        assert_eq!(Some(30), store.peek(&2).await);
+    }
+
+    #[tokio::test]
+    async fn poke_on_missing_key_does_not_change_eviction_order() {
+        let mut store = lru(2).await;
+        store.poke(&99).await;
+        store.put(0, 10).await.unwrap();
+        store.put(1, 20).await.unwrap();
+
+        store.poke(&99).await;
+        store.put(2, 30).await.unwrap();
+
+        assert!(!store.contains(&99).await);
+        assert_eq!(None, store.peek(&0).await);
+        assert_eq!(Some(20), store.peek(&1).await);
+        assert_eq!(Some(30), store.peek(&2).await);
     }
 
     #[tokio::test]
