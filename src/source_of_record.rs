@@ -4,15 +4,12 @@ pub mod pub_sub;
 
 use std::{borrow::Borrow, future::Future};
 
-pub use concurrent::JoinedSource;
-
 /// The [`SourceOfRecord`] represents the real location of the data and the semantics of when it is
 /// considered valid or invalid. It is the "source of truth" for the cache to fetch accurate state
 /// from.
 ///
 /// It is the key trait for decoupling the application logic from the general purpose strategy
 /// implementations. Implementations can be composed to reuse and customize common implementations.
-/// Wrap a source in [`JoinedSource`] to share overlapping retrievals for the same key.
 #[trait_variant::make(Send + Sync)]
 pub trait SourceOfRecord {
     type Key: Clone + Send + Sync;
