@@ -1,2 +1,3 @@
 pub mod lru;
-mod ttl;
+pub mod tlru;
+pub mod ttl;
