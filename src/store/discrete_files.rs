@@ -22,9 +22,10 @@ use crate::{CacheBrownsResult, store::Store};
 /// at startup, or at any other point during its lifetime may lead to undefined behavior.
 ///
 /// An index of key to path mappings is held in memory. This index is rebuilt from existing data on
-/// startup by iterating over the files in the directory. If a record fails to deserialize, it is
-/// silently dropped. Since this is a cache, the rehydration is best-effort. The paths of all
-/// failures are returned.
+/// startup by iterating over the files in the directory. Individual records that cannot be read or
+/// deserialized are omitted from the index, and their paths are returned to the caller. Their files
+/// are not deleted. Directory creation or enumeration failures abort construction: an incomplete
+/// scan could hide existing keys and allow later writes to create duplicate records.
 ///
 /// Before using, *strongly consider* using [`DiscreteFileStoreVolatile`] instead. Do you really
 /// *need* this cache to rehydrate without hitting the source of record? Is the cost high when weighed
@@ -49,44 +50,54 @@ where
     Value: Clone + Serialize + for<'a> Deserialize<'a>,
     Serde: DiscreteFileSerializerDeserializer<Record<Key, Value>> + Send,
 {
+    /// Reopens the store, returning paths of individual records that could not be loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory cannot be created or completely enumerated, or if multiple
+    /// readable records have the same key. No store is returned on failure, and existing files are
+    /// left unchanged. Callers may explicitly choose another cache after handling the error.
     pub fn new<P: Into<PathBuf>>(
         cache_directory: P,
     ) -> Result<(Self, impl Iterator<Item = PathBuf>), Error> {
+        Self::new_with_read_dir(cache_directory.into(), |directory| {
+            fs::read_dir(directory)
+                .map(|entries| entries.map(|entry| entry.map(|entry| entry.path())))
+        })
+    }
+
+    fn new_with_read_dir<I>(
+        cache_directory: PathBuf,
+        read_dir: impl FnOnce(&Path) -> Result<I, Error>,
+    ) -> Result<(Self, vec::IntoIter<PathBuf>), Error>
+    where
+        I: IntoIterator<Item = Result<PathBuf, Error>>,
+    {
         let mut store = Self {
-            cache_directory: cache_directory.into(),
+            cache_directory,
             index: HashMap::new(),
             phantom_serde: Default::default(),
             phantom_value: Default::default(),
         };
-        let failures = Self::rehydrate_index(&mut store)?;
-
-        Ok((store, failures))
-    }
-
-    fn rehydrate_index(
-        store: &mut DiscreteFileStoreNonVolatile<Key, Record<Key, Value>, Serde>,
-    ) -> Result<impl Iterator<Item = PathBuf> + use<Key, Value, Serde>, Error> {
         fs::create_dir_all(store.cache_directory.as_path())?;
         let mut failures = Vec::new();
 
-        if let Ok(paths) = fs::read_dir(store.cache_directory.as_path()) {
-            for dir_entry in paths.flatten() {
-                let path = dir_entry.path();
+        for path in read_dir(store.cache_directory.as_path())? {
+            let path = path?;
 
-                if let Some(record) = get::<Serde, Record<Key, Value>>(&path) {
-                    if store.index.insert(record.key.clone(), path).is_some() {
-                        return Err(Error::new(
-                            ErrorKind::InvalidData,
-                            format!("Duplicate key {:?}", record.key),
-                        ));
-                    }
-                } else {
-                    failures.push(path);
+            if let Some(record) = get::<Serde, Record<Key, Value>>(&path) {
+                if store.index.insert(record.key.clone(), path).is_some() {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!("Duplicate key {:?}", record.key),
+                    ));
                 }
+            } else {
+                failures.push(path);
             }
         }
 
-        Ok(failures.into_iter())
+        Ok((store, failures.into_iter()))
     }
 }
 
@@ -825,6 +836,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_volatile_directory_open_failure_aborts_construction() {
+        let dir = create_with_valid_file();
+        let original = fs::read(dir.path().join("a")).unwrap();
+        let result = DiscreteFileStoreNonVolatileJson::<u32, Record<u32, u32>>::new_with_read_dir(
+            dir.path().to_path_buf(),
+            |directory| {
+                assert!(directory.is_dir());
+                Err::<Vec<Result<PathBuf, Error>>, _>(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "injected directory open failure",
+                ))
+            },
+        );
+        let error = result
+            .err()
+            .expect("directory open failure must abort construction");
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "injected directory open failure");
+        assert_eq!(fs::read(dir.path().join("a")).unwrap(), original);
+
+        let (store, failures) = non_volatile_from_path(&dir).unwrap();
+        assert_eq!(failures.count(), 0);
+        assert_eq!(store.get(&VALID_DATA1_KEY).await, Some(42));
+    }
+
+    #[tokio::test]
+    async fn non_volatile_directory_entry_failure_rejects_partial_index() {
+        for read_first_record in [false, true] {
+            let dir = create_with_valid_file();
+            fs::write(dir.path().join("b"), VALID_DATA2).unwrap();
+            let original_a = fs::read(dir.path().join("a")).unwrap();
+            let original_b = fs::read(dir.path().join("b")).unwrap();
+            let mut entries = Vec::new();
+            if read_first_record {
+                entries.push(Ok(dir.path().join("a")));
+            }
+            entries.push(Err(Error::new(
+                ErrorKind::Interrupted,
+                "injected directory entry failure",
+            )));
+            entries.push(Ok(dir.path().join("b")));
+            let result =
+                DiscreteFileStoreNonVolatileJson::<u32, Record<u32, u32>>::new_with_read_dir(
+                    dir.path().to_path_buf(),
+                    |_| Ok(entries),
+                );
+            let error = result
+                .err()
+                .expect("entry failure must not return a partial store");
+            assert_eq!(error.kind(), ErrorKind::Interrupted);
+            assert_eq!(error.to_string(), "injected directory entry failure");
+            assert_eq!(fs::read(dir.path().join("a")).unwrap(), original_a);
+            assert_eq!(fs::read(dir.path().join("b")).unwrap(), original_b);
+
+            let (store, failures) = non_volatile_from_path(&dir).unwrap();
+            assert_eq!(failures.count(), 0);
+            assert_eq!(store.get(&VALID_DATA1_KEY).await, Some(42));
+            assert_eq!(store.get(&VALID_DATA2_KEY).await, Some(42));
+        }
+    }
+
+    #[tokio::test]
     async fn serialize_deserialize_struct_happy_path() {
         #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
         struct Bar {
@@ -951,5 +1024,216 @@ mod tests {
         }
 
         Ok((factory(dir.path().to_path_buf())?, dir))
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    use super::*;
+    use crate::{
+        hydration::{CacheLookupSuccess, pull::PullHydrator},
+        managed_cache::{CacheLookupFailure, InvalidCacheEntryBehavior, ManagedCache},
+        source_of_record::SourceOfRecord,
+    };
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Value(i32);
+
+    impl From<CacheLookupSuccess<Value>> for Value {
+        fn from(value: CacheLookupSuccess<Value>) -> Self {
+            value.into_inner()
+        }
+    }
+
+    #[derive(Clone)]
+    struct Source {
+        values: Arc<Mutex<HashMap<i32, Value>>>,
+        available: Arc<AtomicBool>,
+        fetches: Arc<AtomicUsize>,
+    }
+
+    impl Source {
+        fn new() -> Self {
+            Self {
+                values: Arc::new(Mutex::new(HashMap::from([(1, Value(10)), (2, Value(20))]))),
+                available: Arc::new(AtomicBool::new(true)),
+                fetches: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl SourceOfRecord for Source {
+        type Key = i32;
+        type Value = Value;
+
+        async fn retrieve<Q: Borrow<i32> + Sync>(&self, key: &Q) -> Option<Value> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            self.available
+                .load(Ordering::SeqCst)
+                .then(|| self.values.lock().unwrap().get(key.borrow()).cloned())
+                .flatten()
+        }
+
+        async fn is_valid(&self, key: &i32, value: &Value) -> bool {
+            self.values.lock().unwrap().get(key) == Some(value)
+        }
+    }
+
+    type Disk<Serde> = DiscreteFileStoreNonVolatile<i32, Record<i32, Value>, Serde>;
+
+    fn reopen<Serde>(path: &Path) -> (Disk<Serde>, Vec<PathBuf>)
+    where
+        Serde: DiscreteFileSerializerDeserializer<Record<i32, Value>> + Send,
+    {
+        let (store, failures) = Disk::<Serde>::new(path).unwrap();
+        (store, failures.collect())
+    }
+
+    #[tokio::test]
+    async fn json_restart_drops_corruption_and_revalidates_surviving_records() {
+        restart_recovery::<JsonDiscreteFileSerializerDeserializer<Record<i32, Value>>>().await;
+    }
+
+    #[tokio::test]
+    async fn bincode_restart_drops_corruption_and_revalidates_surviving_records() {
+        restart_recovery::<BincodeDiscreteFileSerializerDeserializer<Record<i32, Value>>>().await;
+    }
+
+    async fn restart_recovery<Serde>()
+    where
+        Serde: DiscreteFileSerializerDeserializer<Record<i32, Value>> + Send + Sync,
+    {
+        let directory = tempdir::TempDir::new_in(".", "cache-restart-recovery").unwrap();
+        let (mut store, failures) = reopen::<Serde>(directory.path());
+        assert!(failures.is_empty());
+        store.put(1, Value(10)).await.unwrap();
+        store.put(2, Value(20)).await.unwrap();
+        let corrupt_path = store.index.get(&2).unwrap().clone();
+        drop(store);
+        fs::write(&corrupt_path, []).unwrap();
+
+        let source = Source::new();
+        source.available.store(false, Ordering::SeqCst);
+        let (store, failures) = reopen::<Serde>(directory.path());
+        assert_eq!(failures, vec![corrupt_path.clone()]);
+        let mut cache = ManagedCache::new(
+            PullHydrator::new(store, source.clone()),
+            InvalidCacheEntryBehavior::ReturnNotValid,
+        );
+        assert_eq!(
+            cache.get(&1).await.unwrap(),
+            CacheLookupSuccess::Hit(Value(10))
+        );
+        assert_eq!(source.fetches.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            cache.get(&2).await,
+            Err(CacheLookupFailure::NotFound)
+        ));
+        source.available.store(true, Ordering::SeqCst);
+        assert_eq!(
+            cache.get(&2).await.unwrap(),
+            CacheLookupSuccess::Miss(Value(20))
+        );
+
+        source.values.lock().unwrap().insert(1, Value(11));
+        source.available.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            cache.get(&1).await,
+            Err(CacheLookupFailure::NotValid)
+        ));
+        source.available.store(true, Ordering::SeqCst);
+        assert_eq!(
+            cache.get(&1).await.unwrap(),
+            CacheLookupSuccess::Refresh(Value(11))
+        );
+        drop(cache);
+
+        let (store, failures) = reopen::<Serde>(directory.path());
+        assert_eq!(failures, vec![corrupt_path.clone()]);
+        fs::remove_file(corrupt_path).unwrap();
+        source.available.store(false, Ordering::SeqCst);
+        let fetches = source.fetches.load(Ordering::SeqCst);
+        let mut cache = ManagedCache::new(
+            PullHydrator::new(store, source.clone()),
+            InvalidCacheEntryBehavior::ReturnNotValid,
+        );
+        assert_eq!(
+            cache.get(&1).await.unwrap(),
+            CacheLookupSuccess::Hit(Value(11))
+        );
+        assert_eq!(
+            cache.get(&2).await.unwrap(),
+            CacheLookupSuccess::Hit(Value(20))
+        );
+        assert_eq!(source.fetches.load(Ordering::SeqCst), fetches);
+        drop(cache);
+        let (_store, failures) = reopen::<Serde>(directory.path());
+        assert!(failures.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn failed_physical_delete_and_locked_rehydration_remain_validated() {
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+        let directory = tempdir::TempDir::new_in(".", "cache-delete-restart").unwrap();
+        let (mut store, failures) =
+            reopen::<JsonDiscreteFileSerializerDeserializer<Record<i32, Value>>>(directory.path());
+        assert!(failures.is_empty());
+        store.put(1, Value(10)).await.unwrap();
+        let path = store.index.get(&1).unwrap().clone();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(store.delete(&1).await.is_err());
+        assert!(!store.contains(&1).await);
+        drop(store);
+
+        let source = Source::new();
+        source.values.lock().unwrap().insert(1, Value(11));
+        source.available.store(false, Ordering::SeqCst);
+        let (store, failures) =
+            reopen::<JsonDiscreteFileSerializerDeserializer<Record<i32, Value>>>(directory.path());
+        assert_eq!(failures, vec![path]);
+        let mut cache = ManagedCache::new(
+            PullHydrator::new(store, source.clone()),
+            InvalidCacheEntryBehavior::ReturnNotValid,
+        );
+        assert!(matches!(
+            cache.get(&1).await,
+            Err(CacheLookupFailure::NotFound)
+        ));
+        drop(cache);
+        drop(held);
+
+        let (store, failures) =
+            reopen::<JsonDiscreteFileSerializerDeserializer<Record<i32, Value>>>(directory.path());
+        assert!(failures.is_empty());
+        let mut cache = ManagedCache::new(
+            PullHydrator::new(store, source.clone()),
+            InvalidCacheEntryBehavior::ReturnNotValid,
+        );
+        assert!(matches!(
+            cache.get(&1).await,
+            Err(CacheLookupFailure::NotValid)
+        ));
+        source.available.store(true, Ordering::SeqCst);
+        assert_eq!(
+            cache.get(&1).await.unwrap(),
+            CacheLookupSuccess::Refresh(Value(11))
+        );
+        cache.stop_tracking(&1).await.unwrap();
+        drop(cache);
+        let (store, failures) =
+            reopen::<JsonDiscreteFileSerializerDeserializer<Record<i32, Value>>>(directory.path());
+        assert!(failures.is_empty());
+        assert_eq!(store.keys().await.count(), 0);
     }
 }
