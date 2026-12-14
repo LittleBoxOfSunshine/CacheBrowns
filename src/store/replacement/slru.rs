@@ -73,8 +73,10 @@ where
     /// including for a total capacity of one.
     ///
     /// Invalid limits or a store already exceeding the total capacity return an
-    /// error without deleting entries. Use [`Self::new_trimming`] to opt into
-    /// evicting excess pre-existing entries.
+    /// error without deleting entries. Oversized-store errors report the entry
+    /// count and configured capacity. Use [`Self::new_trimming`] to opt into evicting
+    /// excess pre-existing entries. On error, the owned store is dropped; its
+    /// destructor still applies.
     pub async fn new(
         max_capacity: NonZeroUsize,
         protected_capacity: usize,
@@ -110,11 +112,8 @@ where
         }
 
         let probationary: VecDeque<_> = store.keys().await.collect();
-        if !trim && probationary.len() > max_capacity.get() {
-            return Err(Box::new(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "store exceeds total capacity",
-            )));
+        if !trim {
+            super::validate_initial_capacity(probationary.len(), max_capacity)?;
         }
         let mut slru = Self {
             store,
