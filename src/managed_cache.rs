@@ -10,6 +10,8 @@ use std::{
 
 use thiserror::Error;
 
+pub mod projection;
+
 use crate::{
     CacheBrownsResult,
     hydration::{CacheLookupSuccess, Hydrator, pull::PullHydrator},

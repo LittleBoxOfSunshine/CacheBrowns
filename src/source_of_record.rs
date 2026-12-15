@@ -33,10 +33,19 @@ pub trait SourceOfRecord {
     /// Batched version of [`SourceOfRecord::retrieve`]. Retrieves records in as few batches as
     /// possible. Some sources can fetch many records at once, informing the source up front that
     /// multiple records are required allows for potential optimization.
+    ///
+    /// The outer future prepares batches; source I/O belongs in the returned futures. Consumers
+    /// may execute batches sequentially and drop unstarted batches on cancellation. Results are
+    /// keyed, not positional, and unavailable records may be omitted. Each batch future represents
+    /// one source call for concurrency limiting. Returned iterators and futures must be `Send`
+    /// so background hydrators can execute them.
     async fn batch_retrieve<I>(
         &self,
         keys: I,
-    ) -> impl Iterator<Item = impl Future<Output = impl Iterator<Item = (Self::Key, Option<Self::Value>)>>>
+    ) -> impl Iterator<
+        Item = impl Future<Output = impl Iterator<Item = (Self::Key, Option<Self::Value>)> + Send>
+               + Send,
+    > + Send
     where
         I: Iterator<Item = Self::Key> + Send + Sync,
         Self: Sized,
@@ -54,10 +63,15 @@ pub trait SourceOfRecord {
     /// Batched version of [`SourceOfRecord::retrieve_with_hint`]. Retrieves records in as few batches as
     /// possible. Some sources can fetch many records at once, informing the source up front that
     /// multiple records are required allows for potential optimization.
+    ///
+    /// Execution and result semantics match [`SourceOfRecord::batch_retrieve`].
     async fn batch_retrieve_with_hint<I>(
         &self,
         keys_with_hints: I,
-    ) -> impl Iterator<Item = impl Future<Output = impl Iterator<Item = (Self::Key, Option<Self::Value>)>>>
+    ) -> impl Iterator<
+        Item = impl Future<Output = impl Iterator<Item = (Self::Key, Option<Self::Value>)> + Send>
+               + Send,
+    > + Send
     where
         I: Iterator<Item = (Self::Key, Self::Value)> + Send + Sync,
         Self: Sized,
@@ -103,6 +117,62 @@ pub mod test_helpers {
 
         pub fn is_valid(&self, _key: &i32, _value: &i32) -> bool {
             unimplemented!()
+        }
+
+        pub fn batch_retrieve(&self, _keys: Vec<i32>) -> Vec<Vec<(i32, Option<i32>)>> {
+            unimplemented!()
+        }
+
+        pub fn batch_retrieve_with_hint(
+            &self,
+            _hints: Vec<(i32, i32)>,
+        ) -> Vec<Vec<(i32, Option<i32>)>> {
+            unimplemented!()
+        }
+    }
+
+    pub struct BatchSorWrapper(pub MockSor);
+
+    impl SourceOfRecord for BatchSorWrapper {
+        type Key = i32;
+        type Value = i32;
+
+        async fn retrieve<Q: Borrow<i32> + Sync>(&self, key: &Q) -> Option<i32> {
+            self.0.retrieve(key.borrow())
+        }
+
+        async fn batch_retrieve<I>(
+            &self,
+            keys: I,
+        ) -> impl Iterator<
+            Item = impl Future<Output = impl Iterator<Item = (i32, Option<i32>)> + Send> + Send,
+        > + Send
+        where
+            I: Iterator<Item = i32> + Send + Sync,
+        {
+            self.0
+                .batch_retrieve(keys.collect())
+                .into_iter()
+                .map(|batch| async move { batch.into_iter() })
+        }
+
+        async fn batch_retrieve_with_hint<I>(
+            &self,
+            hints: I,
+        ) -> impl Iterator<
+            Item = impl Future<Output = impl Iterator<Item = (i32, Option<i32>)> + Send> + Send,
+        > + Send
+        where
+            I: Iterator<Item = (i32, i32)> + Send + Sync,
+        {
+            self.0
+                .batch_retrieve_with_hint(hints.collect())
+                .into_iter()
+                .map(|batch| async move { batch.into_iter() })
+        }
+
+        async fn is_valid(&self, key: &i32, value: &i32) -> bool {
+            self.0.is_valid(key, value)
         }
     }
 
