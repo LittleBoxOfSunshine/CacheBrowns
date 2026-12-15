@@ -109,6 +109,14 @@ not need to be handled by the application code, they can be injected as strategi
 This project welcomes contributions and suggestions. By making contributions, you agree that they will be made available
 under both licenses of this project.
 
+## Formal Model (experimental)
+
+The [TLA+ coherency models](spec/README.md) describe concurrent reads, pull and polling hydration,
+fallible storage, eviction, and tiered partial writes. They make the semantic obligations of trait
+implementations explicit and distinguish source provenance and validation safety from stronger
+freshness guarantees. The model guide includes executable TLC checks and negative controls;
+these models are not a proof that every Rust implementation satisfies those obligations.
+
 ## Acknowledgments
 
 This project is a fork of an open source Microsoft Hackathon project. I have gotten feedback on the ideas from various
