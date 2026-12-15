@@ -1,5 +1,6 @@
 use std::{
     borrow::Borrow,
+    future::Future,
     time::{Duration, Instant},
 };
 
@@ -17,6 +18,7 @@ use crate::{hydration::CacheLookupSuccess, source_of_record::SourceOfRecord};
 /// [`TtlReplacement`][crate::store::replacement::ttl::TtlReplacement].
 ///
 /// Timestamps use monotonic [`Instant`] values, so records are process-local, not serializable.
+/// Native batches are preserved, with timestamps captured when each batch finishes.
 pub struct TtlSourceOfRecord<Sor, C = fn() -> Instant> {
     inner: Sor,
     ttl: Duration,
@@ -68,6 +70,62 @@ where
             .map(|value| self.wrap_in_ttl_record(value))
     }
 
+    async fn batch_retrieve<I>(
+        &self,
+        keys: I,
+    ) -> impl Iterator<
+        Item = impl Future<Output = impl Iterator<Item = (Self::Key, Option<Self::Value>)> + Send>
+               + Send,
+    > + Send
+    where
+        I: Iterator<Item = Self::Key> + Send + Sync,
+    {
+        self.inner
+            .batch_retrieve(keys)
+            .await
+            .map(move |batch| async move {
+                let values = batch.await;
+                let retrieved_at = (self.clock)();
+                values.map(move |(key, value)| {
+                    (
+                        key,
+                        value.map(|inner| TtlRecord {
+                            inner,
+                            retrieved_at,
+                        }),
+                    )
+                })
+            })
+    }
+
+    async fn batch_retrieve_with_hint<I>(
+        &self,
+        keys_with_hints: I,
+    ) -> impl Iterator<
+        Item = impl Future<Output = impl Iterator<Item = (Self::Key, Option<Self::Value>)> + Send>
+               + Send,
+    > + Send
+    where
+        I: Iterator<Item = (Self::Key, Self::Value)> + Send + Sync,
+    {
+        self.inner
+            .batch_retrieve_with_hint(keys_with_hints.map(|(key, value)| (key, value.inner)))
+            .await
+            .map(move |batch| async move {
+                let values = batch.await;
+                let retrieved_at = (self.clock)();
+                values.map(move |(key, value)| {
+                    (
+                        key,
+                        value.map(|inner| TtlRecord {
+                            inner,
+                            retrieved_at,
+                        }),
+                    )
+                })
+            })
+    }
+
     async fn is_valid(&self, key: &Self::Key, value: &Self::Value) -> bool {
         (self.clock)().saturating_duration_since(value.retrieved_at) < self.ttl
             && self.inner.is_valid(key, &value.inner).await
@@ -111,11 +169,61 @@ mod tests {
     use crate::{
         hydration::pull::PullHydrator,
         managed_cache::{CacheLookupFailure, InvalidCacheEntryBehavior, ManagedCache},
-        source_of_record::test_helpers::{MockSor, MockSorWrapper},
+        source_of_record::test_helpers::{BatchSorWrapper, MockSor, MockSorWrapper},
         store::memory::MemoryStore,
     };
 
     const TTL: Duration = Duration::from_millis(100);
+
+    #[tokio::test]
+    async fn native_batches_forward_hints_failures_and_timestamp_completion_not_consumption() {
+        let mut mock = MockSor::new();
+        mock.expect_batch_retrieve()
+            .once()
+            .with(eq(vec![1, 2]))
+            .returning(|_| vec![vec![(1, Some(10)), (2, None)]]);
+        mock.expect_batch_retrieve_with_hint()
+            .once()
+            .with(eq(vec![(1, 10), (2, 20)]))
+            .returning(|_| vec![vec![(2, None), (1, Some(11))]]);
+        mock.expect_is_valid()
+            .once()
+            .with(eq(1), eq(11))
+            .return_const(true);
+        let start = Instant::now();
+        let elapsed_ms = Arc::new(AtomicU64::new(0));
+        let elapsed = elapsed_ms.clone();
+        let source = TtlSourceOfRecord {
+            inner: BatchSorWrapper(mock),
+            ttl: TTL,
+            clock: move || start + Duration::from_millis(elapsed.load(SeqCst)),
+        };
+        let mut batches = source.batch_retrieve([1, 2].into_iter()).await;
+        elapsed_ms.store(10, SeqCst);
+        let records = batches.next().unwrap().await;
+        elapsed_ms.store(20, SeqCst);
+        let records: Vec<_> = records.collect();
+        let original = records[0].1.as_ref().unwrap();
+        assert_eq!(original.retrieved_at, start + Duration::from_millis(10));
+        assert!(records[1].1.is_none());
+
+        elapsed_ms.store(100, SeqCst);
+        let mut batches = source
+            .batch_retrieve_with_hint(
+                [(1, original.clone()), (2, source.wrap_in_ttl_record(20))].into_iter(),
+            )
+            .await;
+        let refreshed = batches.next().unwrap().await;
+        elapsed_ms.store(105, SeqCst);
+        let refreshed: Vec<_> = refreshed.collect();
+        assert!(refreshed[0].1.is_none());
+        let refreshed = refreshed[1].1.as_ref().unwrap();
+        assert_eq!(*refreshed.inner(), 11);
+        assert_eq!(refreshed.retrieved_at, start + Duration::from_millis(100));
+        elapsed_ms.store(110, SeqCst);
+        assert!(!source.is_valid(&1, original).await);
+        assert!(source.is_valid(&1, refreshed).await);
+    }
 
     fn source(
         ttl: Duration,

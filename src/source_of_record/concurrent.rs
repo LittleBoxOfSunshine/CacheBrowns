@@ -31,8 +31,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// [`SourceOfRecord::retrieve`] and [`SourceOfRecord::retrieve_with_hint`] share calls with each
 /// other. Both return the canonical value, the hint is only an optimization, so whichever caller
-/// arrived first determines how the shared call is made. The batch functions are built on those two
-/// and are coalesced as well.
+/// arrived first determines how the shared call is made. Batch functions deliberately use those
+/// single-key operations, preserving per-key sharing rather than native batching. For a whole
+/// dataset cached at key `()`, that ordinary key already identifies the entire fetch scope.
 ///
 /// If the caller driving a shared call is dropped, another waiter resumes the same future.
 /// Dropping all callers cancels the future; no background task is spawned.
@@ -160,6 +161,9 @@ where
 ///
 /// This limits calls, it doesn't remove redundant ones. Combine it with
 /// [`CoalescingSourceOfRecord`] to also avoid duplicate calls for the same key.
+///
+/// Native batches are preserved, with one permit held per executing batch future, not per key.
+/// Preparing the batch iterator does not hold a permit.
 pub struct ConcurrencyLimitedSourceOfRecord<Sor> {
     inner: Sor,
     permits: Semaphore,
@@ -201,6 +205,38 @@ where
     ) -> Option<Self::Value> {
         self.limited(self.inner.retrieve_with_hint(key, current_value))
             .await
+    }
+
+    async fn batch_retrieve<I>(
+        &self,
+        keys: I,
+    ) -> impl Iterator<
+        Item = impl Future<Output = impl Iterator<Item = (Self::Key, Option<Self::Value>)> + Send>
+               + Send,
+    > + Send
+    where
+        I: Iterator<Item = Self::Key> + Send + Sync,
+    {
+        self.inner
+            .batch_retrieve(keys)
+            .await
+            .map(move |batch| async move { self.limited(batch).await })
+    }
+
+    async fn batch_retrieve_with_hint<I>(
+        &self,
+        keys_with_hints: I,
+    ) -> impl Iterator<
+        Item = impl Future<Output = impl Iterator<Item = (Self::Key, Option<Self::Value>)> + Send>
+               + Send,
+    > + Send
+    where
+        I: Iterator<Item = (Self::Key, Self::Value)> + Send + Sync,
+    {
+        self.inner
+            .batch_retrieve_with_hint(keys_with_hints)
+            .await
+            .map(move |batch| async move { self.limited(batch).await })
     }
 
     async fn is_valid(&self, key: &Self::Key, value: &Self::Value) -> bool {
@@ -277,6 +313,85 @@ mod tests {
 
     fn coalescing(source: CountingSource) -> CoalescingSourceOfRecord<'static, CountingSource> {
         CoalescingSourceOfRecord::new(source)
+    }
+
+    struct NativeBatchSource(CountingSource);
+
+    impl SourceOfRecord for NativeBatchSource {
+        type Key = u32;
+        type Value = u32;
+
+        async fn retrieve<Q: Borrow<u32> + Sync>(&self, key: &Q) -> Option<u32> {
+            self.0.retrieve(key).await
+        }
+
+        async fn batch_retrieve<I>(
+            &self,
+            keys: I,
+        ) -> impl Iterator<
+            Item = impl Future<Output = impl Iterator<Item = (u32, Option<u32>)> + Send> + Send,
+        > + Send
+        where
+            I: Iterator<Item = u32> + Send + Sync,
+        {
+            let keys: Vec<_> = keys.collect();
+            let chunks: Vec<_> = keys.chunks(2).map(|chunk| chunk.to_vec()).collect();
+            chunks.into_iter().map(move |keys| async move {
+                self.0.calls.fetch_add(1, SeqCst);
+                self.0.run(keys[0]).await;
+                keys.into_iter().map(|key| (key, Some(key * 10)))
+            })
+        }
+
+        async fn batch_retrieve_with_hint<I>(
+            &self,
+            hints: I,
+        ) -> impl Iterator<
+            Item = impl Future<Output = impl Iterator<Item = (u32, Option<u32>)> + Send> + Send,
+        > + Send
+        where
+            I: Iterator<Item = (u32, u32)> + Send + Sync,
+        {
+            self.batch_retrieve(hints.map(|(key, _)| key)).await
+        }
+
+        async fn is_valid(&self, key: &u32, value: &u32) -> bool {
+            self.0.is_valid(key, value).await
+        }
+    }
+
+    #[test_case::test_case(1)]
+    #[test_case::test_case(2)]
+    #[tokio::test]
+    async fn native_batch_calls_and_single_key_calls_share_the_same_limit(limit: usize) {
+        let sor = ConcurrencyLimitedSourceOfRecord::new(
+            NativeBatchSource(CountingSource::default()),
+            NonZeroUsize::new(limit).unwrap(),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let held = sor.permits.acquire().await.unwrap();
+            let mut batches = sor.batch_retrieve([1, 2, 3, 4].into_iter()).await;
+            let mut hinted = sor
+                .batch_retrieve_with_hint([(6, 0), (7, 0)].into_iter())
+                .await;
+            assert_eq!(sor.inner.0.calls.load(SeqCst), 0);
+            drop(held);
+            let (one, two, hint, single) = tokio::join!(
+                batches.next().unwrap(),
+                batches.next().unwrap(),
+                hinted.next().unwrap(),
+                sor.retrieve(&5)
+            );
+            assert_eq!(one.collect::<Vec<_>>(), vec![(1, Some(10)), (2, Some(20))]);
+            assert_eq!(two.collect::<Vec<_>>(), vec![(3, Some(30)), (4, Some(40))]);
+            assert_eq!(hint.collect::<Vec<_>>(), vec![(6, Some(60)), (7, Some(70))]);
+            assert_eq!(single, Some(50));
+            assert_eq!(sor.inner.0.calls.load(SeqCst), 4);
+            assert_eq!(sor.inner.0.max_running.load(SeqCst), limit);
+            assert_eq!(sor.permits.available_permits(), limit);
+        })
+        .await
+        .expect("batch limiter deadlocked");
     }
 
     #[tokio::test]

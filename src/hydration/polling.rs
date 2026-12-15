@@ -17,8 +17,9 @@ use crate::{CacheBrownsResult, source_of_record::SourceOfRecord, store::Store};
 /// provided [`SourceOfRecord`] must internally enforce this logic. See [`crate::source_of_record::concurrent`]
 /// for generic wrappers.
 ///
-/// Dropping the hydrator cancels future polling passes. An in-flight entry refresh is allowed to
-/// finish, then the pass exits before processing another entry.
+/// Refresh passes use [`SourceOfRecord::batch_retrieve_with_hint`], with batch sizes chosen by the
+/// source. No store lock is held during source I/O. Dropping the hydrator lets an in-flight batch
+/// finish, including its store updates, then stops before starting another batch.
 pub struct PollingHydrator<S, Sor>
 where
     S: Store + Send + Sync + 'static,
@@ -75,9 +76,10 @@ where
             .await
             .collect_vec();
 
+        let mut hints = Vec::with_capacity(keys.len());
         for key in keys {
             if !checker.is_running() {
-                break;
+                return;
             }
 
             // Fetch separately to release the lock
@@ -85,16 +87,28 @@ where
 
             // If value was deleted since pulling keys, don't issue a superfluous retrieve.
             if let Some(value) = peeked_value {
-                let canonical_value = shared_inner_state
-                    .data_source
-                    .retrieve_with_hint(&key, &value);
+                hints.push((key, value));
+            }
+        }
 
-                if let Some(v) = canonical_value.await.as_ref() {
+        if hints.is_empty() || !checker.is_running() {
+            return;
+        }
+        let batches = shared_inner_state
+            .data_source
+            .batch_retrieve_with_hint(hints.into_iter())
+            .await;
+        for batch in batches {
+            if !checker.is_running() {
+                break;
+            }
+            for (key, value) in batch.await {
+                if let Some(value) = value {
                     let mut store_handle = shared_inner_state.store.write().await;
 
                     // TODO: During telemetry pass, consider making this not silent
                     // Respect delete if delete occurred during retrieval
-                    let _ = store_handle.update(key, v.clone()).await;
+                    let _ = store_handle.update(key, value).await;
                 }
             }
         }
@@ -195,7 +209,7 @@ mod tests {
         hydration::{CacheLookupSuccess, Hydrator, polling::PollingHydrator},
         source_of_record::{
             SourceOfRecord,
-            test_helpers::{MockSor, MockSorWrapper},
+            test_helpers::{BatchSorWrapper, MockSor, MockSorWrapper},
         },
         store::{
             Store,
@@ -209,6 +223,61 @@ mod tests {
 
     fn base_fakes() -> (MockStore, MockSor) {
         (MockStore::new(), MockSor::new())
+    }
+
+    #[tokio::test]
+    async fn native_batches_refresh_by_key_and_preserve_failed_or_omitted_values() {
+        let mut source = MockSor::new();
+        source
+            .expect_batch_retrieve_with_hint()
+            .once()
+            .withf(|hints| {
+                let mut hints = hints.clone();
+                hints.sort();
+                hints == vec![(1, 10), (2, 20), (3, 30), (4, 40)]
+            })
+            .returning(|_| vec![vec![(2, None), (1, Some(11))], vec![(3, Some(31))]]);
+        let polling = manual_polling(
+            MemoryStore::from(HashMap::from([(1, 10), (2, 20), (3, 30), (4, 40)])),
+            BatchSorWrapper(source),
+        );
+        poll_once(&polling).await;
+        let store = polling.shared_inner_state.store.read().await;
+        assert_eq!(store.peek(&1).await, Some(11));
+        assert_eq!(store.peek(&2).await, Some(20));
+        assert_eq!(store.peek(&3).await, Some(31));
+        assert_eq!(store.peek(&4).await, Some(40));
+    }
+
+    #[tokio::test]
+    async fn native_batch_finishes_on_drop_respects_deletion_and_skips_later_batches() {
+        bounded(async {
+            let gate = Arc::new(Gate::default());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let polling = PollingHydrator::new(
+                BatchCancellationSource(CancellationSource {
+                    gate: gate.clone(),
+                    calls: calls.clone(),
+                }),
+                MemoryStore::from(HashMap::from([(1, 10), (2, 20), (3, 30), (4, 40)])),
+                NEVER,
+            );
+            let state = polling.shared_inner_state.clone();
+            gate.started.notified().await;
+            polling.stop_tracking(&1).await.unwrap();
+            drop(polling);
+            gate.release.notify_one();
+            while Arc::strong_count(&state) > 1 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let store = state.store.read().await;
+            assert_eq!(store.peek(&1).await, None);
+            assert_eq!(store.peek(&2).await, Some(21));
+            assert_eq!(store.peek(&3).await, Some(30));
+            assert_eq!(store.peek(&4).await, Some(40));
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -376,7 +445,7 @@ mod tests {
             );
 
             tokio::join!(poll_once(&polling), async {
-                // Both keys have been enumerated, but key 2 has not yet been peeked.
+                // Key 2 disappeared between enumeration and the hint snapshot.
                 gate.started.notified().await;
                 polling.stop_tracking(&2).await.unwrap();
                 gate.release.notify_one();
@@ -742,6 +811,40 @@ mod tests {
         retrieve_gate: Option<Arc<Gate>>,
         refresh_gate: Option<Arc<Gate>>,
         refresh_value: Option<i32>,
+    }
+
+    struct BatchCancellationSource(CancellationSource);
+
+    impl SourceOfRecord for BatchCancellationSource {
+        type Key = i32;
+        type Value = i32;
+
+        async fn retrieve<Q: Borrow<i32> + Sync>(&self, _: &Q) -> Option<i32> {
+            panic!("polling must use native batches")
+        }
+
+        async fn batch_retrieve_with_hint<I>(
+            &self,
+            hints: I,
+        ) -> impl Iterator<
+            Item = impl Future<Output = impl Iterator<Item = (i32, Option<i32>)> + Send> + Send,
+        > + Send
+        where
+            I: Iterator<Item = (i32, i32)> + Send + Sync,
+        {
+            let mut hints: Vec<_> = hints.collect();
+            hints.sort();
+            let batches: Vec<_> = hints.chunks(2).map(|chunk| chunk.to_vec()).collect();
+            batches.into_iter().map(move |batch| async move {
+                self.0.calls.fetch_add(1, Ordering::SeqCst);
+                self.0.gate.pause().await;
+                batch.into_iter().map(|(key, value)| (key, Some(value + 1)))
+            })
+        }
+
+        async fn is_valid(&self, _: &i32, _: &i32) -> bool {
+            true
+        }
     }
 
     struct CancellationSource {
