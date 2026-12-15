@@ -11,10 +11,9 @@ use std::{
 };
 
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
-// TODO: Support the notion of versioning?
 use crate::{CacheBrownsResult, store::Store};
 
 /// Stores each element in a unique file, serialized. A single directory is used to represent the
@@ -31,7 +30,8 @@ use crate::{CacheBrownsResult, store::Store};
 /// *need* this cache to rehydrate without hitting the source of record? Is the cost high when weighed
 /// against the frequency of cold starts? Using the Non-Volatile variant prevents using restarts to
 /// clear corruption. Additionally, the application must consider N vs N+1 schema issues when
-/// downgrading or upgrading the executable.
+/// downgrading or upgrading the executable. Use [`Self::new_versioned`] to automatically discard
+/// persisted data when an application-defined version key changes.
 pub struct DiscreteFileStoreNonVolatile<Key, Value, Serde>
 where
     Key: Clone + Eq + Hash + Serialize + for<'a> Deserialize<'a> + Debug,
@@ -64,6 +64,80 @@ where
             fs::read_dir(directory)
                 .map(|entries| entries.map(|entry| entry.map(|entry| entry.path())))
         })
+    }
+
+    /// Reopens a cache only when its persisted version key equals `version`.
+    ///
+    /// The version may be any serializable, deserializable type supporting equality. It is stored
+    /// as JSON in `version.json`, separately from the records in the `records` subdirectory, so
+    /// incompatible records are never deserialized before checking the version. Record serialization
+    /// still uses `Serde`. Choose a new version whenever the key/value schema or serializer changes.
+    ///
+    /// A missing, malformed, or unequal version causes the entire cache directory to be purged
+    /// before an empty store is created. This includes data written by [`Self::new`]. Matching
+    /// versions preserve records across restarts; dropping or flushing the store preserves the
+    /// version marker. Individual unreadable records are reported as with [`Self::new`].
+    ///
+    /// The directory must be exclusively owned by this cache, with no concurrent store instances
+    /// or external modifications. Do not mix versioned and unversioned constructors on the same
+    /// directory. A failed reset may leave the directory partially cleared; no store is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serializing the requested version, reading its marker (other than a
+    /// missing or malformed marker), purging old data, writing the marker, or opening the store
+    /// fails. A new marker is written only after all old data has been removed.
+    ///
+    /// ```
+    /// use cache_browns::store::{
+    ///     Store,
+    ///     discrete_files::{DiscreteFileStoreNonVolatileJson, Record},
+    /// };
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() {
+    /// # let dir = tempdir::TempDir::new("versioned-cache").unwrap();
+    /// let (mut store, failures) =
+    ///     DiscreteFileStoreNonVolatileJson::<u32, Record<u32, String>>::new_versioned(
+    ///         dir.path(),
+    ///         (2_u32, String::from("json")),
+    ///     ).unwrap();
+    /// assert_eq!(failures.count(), 0);
+    /// store.put(42, String::from("cached")).await.unwrap();
+    /// # }
+    /// ```
+    pub fn new_versioned<P, Version>(
+        cache_directory: P,
+        version: Version,
+    ) -> Result<(Self, impl Iterator<Item = PathBuf>), Error>
+    where
+        P: Into<PathBuf>,
+        Version: Serialize + DeserializeOwned + PartialEq,
+    {
+        let cache_directory = cache_directory.into();
+        let marker = cache_directory.join("version.json");
+        let serialized_version = serde_json::to_vec(&version)?;
+        let matches = match File::open(&marker) {
+            Ok(file) => match serde_json::from_reader::<_, Version>(BufReader::new(file)) {
+                Ok(existing) => existing == version,
+                Err(error) if error.is_io() => return Err(error.into()),
+                Err(_) => false,
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+
+        if !matches {
+            match fs::remove_dir_all(&cache_directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            fs::create_dir_all(&cache_directory)?;
+            fs::write(marker, serialized_version)?;
+        }
+
+        Self::new(cache_directory.join("records"))
     }
 
     fn new_with_read_dir<I>(
@@ -395,9 +469,9 @@ where
         .clone()
 }
 
-// Wraps user data for serialization purposes
+/// Serialized key/value envelope used by [`DiscreteFileStoreNonVolatile`].
 #[derive(Serialize, Deserialize, Clone)]
-struct Record<Key, Value> {
+pub struct Record<Key, Value> {
     pub key: Key,
     pub value: Value,
 }
@@ -501,6 +575,7 @@ mod tests {
     use crate::store::{
         Store,
         discrete_files::{
+            BincodeDiscreteFileSerializerDeserializer, DiscreteFileSerializerDeserializer,
             DiscreteFileStoreNonVolatile, DiscreteFileStoreNonVolatileBincode,
             DiscreteFileStoreNonVolatileJson, DiscreteFileStoreVolatileBincode,
             DiscreteFileStoreVolatileJson, JsonDiscreteFileSerializerDeserializer, Record,
@@ -791,6 +866,189 @@ mod tests {
         );
         assert!(store.0.contains(&VALID_DATA2_KEY).await);
         assert_eq!(42, store.0.get(&VALID_DATA2_KEY).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn versioned_store_preserves_matching_data_and_marker_after_flush() {
+        async fn round_trip<Serde>()
+        where
+            Serde: DiscreteFileSerializerDeserializer<Record<u32, String>> + Send + Sync,
+        {
+            #[derive(Serialize, Deserialize, PartialEq)]
+            struct Version {
+                schema: u32,
+                application: String,
+            }
+
+            let version = || Version {
+                schema: 3,
+                application: String::from("cache"),
+            };
+            let dir = TempDir::new("versioned-cache").unwrap();
+            let path = dir.path().join("not-created-yet");
+            let (mut store, failures) = DiscreteFileStoreNonVolatile::<
+                u32,
+                Record<u32, String>,
+                Serde,
+            >::new_versioned(&path, version())
+            .unwrap();
+            assert_eq!(failures.count(), 0);
+            store.put(42, String::from("persisted")).await.unwrap();
+            drop(store);
+
+            let (mut store, failures) = DiscreteFileStoreNonVolatile::<
+                u32,
+                Record<u32, String>,
+                Serde,
+            >::new_versioned(&path, version())
+            .unwrap();
+            assert_eq!(failures.count(), 0);
+            assert_eq!(store.get(&42).await, Some(String::from("persisted")));
+            let marker = fs::read(path.join("version.json")).unwrap();
+            let flushed: Vec<_> = store.flush().await.map(Result::unwrap).collect();
+            assert_eq!(flushed, vec![42]);
+            assert_eq!(fs::read(path.join("version.json")).unwrap(), marker);
+            drop(store);
+
+            let (store, failures) =
+                DiscreteFileStoreNonVolatile::<u32, Record<u32, String>, Serde>::new_versioned(
+                    &path,
+                    version(),
+                )
+                .unwrap();
+            assert_eq!(failures.count(), 0);
+            assert_eq!(store.keys().await.count(), 0);
+        }
+
+        round_trip::<JsonDiscreteFileSerializerDeserializer<Record<u32, String>>>().await;
+        round_trip::<BincodeDiscreteFileSerializerDeserializer<Record<u32, String>>>().await;
+    }
+
+    #[tokio::test]
+    async fn version_change_purges_before_loading_incompatible_records_and_supports_downgrades() {
+        let dir = TempDir::new("versioned-cache").unwrap();
+        let (mut store, _) =
+            DiscreteFileStoreNonVolatileBincode::<u32, Record<u32, u32>>::new_versioned(
+                dir.path(),
+                1_u32,
+            )
+            .unwrap();
+        store.put(42, 42).await.unwrap();
+        drop(store);
+        fs::write(dir.path().join("records").join("corrupt"), b"bad").unwrap();
+        fs::write(dir.path().join("extra"), b"old state").unwrap();
+
+        let (mut store, failures) =
+            DiscreteFileStoreNonVolatileBincode::<u32, Record<u32, String>>::new_versioned(
+                dir.path(),
+                2_u32,
+            )
+            .unwrap();
+        assert_eq!(failures.count(), 0);
+        assert_eq!(store.keys().await.count(), 0);
+        assert_eq!(fs::read_dir(dir.path().join("records")).unwrap().count(), 0);
+        assert!(!dir.path().join("extra").exists());
+        store.put(42, String::from("new schema")).await.unwrap();
+        drop(store);
+
+        let (store, failures) =
+            DiscreteFileStoreNonVolatileBincode::<u32, Record<u32, u32>>::new_versioned(
+                dir.path(),
+                1_u32,
+            )
+            .unwrap();
+        assert_eq!(failures.count(), 0);
+        assert_eq!(store.get(&42).await, None);
+        assert_eq!(fs::read_dir(dir.path().join("records")).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn versioned_store_purges_unversioned_or_invalid_version_state() {
+        for marker in [None, Some("invalid JSON"), Some("\"incompatible type\"")] {
+            let dir = create_with_valid_file();
+            fs::create_dir(dir.path().join("records")).unwrap();
+            fs::write(dir.path().join("records").join("old"), VALID_DATA2).unwrap();
+            if let Some(marker) = marker {
+                fs::write(dir.path().join("version.json"), marker).unwrap();
+            }
+
+            let (store, failures) =
+                DiscreteFileStoreNonVolatileJson::<u32, Record<u32, u32>>::new_versioned(
+                    dir.path(),
+                    1_u32,
+                )
+                .unwrap();
+            assert_eq!(failures.count(), 0);
+            assert_eq!(store.keys().await.count(), 0);
+            assert!(!dir.path().join("a").exists());
+            assert_eq!(fs::read_dir(dir.path().join("records")).unwrap().count(), 0);
+            assert_eq!(fs::read(dir.path().join("version.json")).unwrap(), b"1");
+        }
+    }
+
+    #[tokio::test]
+    async fn versioned_store_reports_bad_records_without_purging_matching_state() {
+        let dir = TempDir::new("versioned-cache").unwrap();
+        let (mut store, _) =
+            DiscreteFileStoreNonVolatileJson::<u32, Record<u32, u32>>::new_versioned(
+                dir.path(),
+                1_u32,
+            )
+            .unwrap();
+        store.put(42, 42).await.unwrap();
+        drop(store);
+        let corrupt = dir.path().join("records").join("corrupt");
+        fs::write(&corrupt, b"bad").unwrap();
+
+        let (store, failures) =
+            DiscreteFileStoreNonVolatileJson::<u32, Record<u32, u32>>::new_versioned(
+                dir.path(),
+                1_u32,
+            )
+            .unwrap();
+        assert_eq!(failures.collect::<Vec<_>>(), vec![corrupt.clone()]);
+        assert!(corrupt.exists());
+        assert_eq!(store.get(&42).await, Some(42));
+    }
+
+    #[test]
+    fn versioned_store_marker_io_failure_does_not_purge() {
+        let dir = create_with_valid_file();
+        fs::create_dir(dir.path().join("version.json")).unwrap();
+        let result = DiscreteFileStoreNonVolatileJson::<u32, Record<u32, u32>>::new_versioned(
+            dir.path(),
+            1_u32,
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a")).unwrap(),
+            VALID_DATA1
+        );
+        assert!(dir.path().join("version.json").is_dir());
+    }
+
+    #[test]
+    fn versioned_store_serialization_failure_does_not_purge() {
+        #[derive(Deserialize, PartialEq)]
+        struct InvalidVersion;
+
+        impl Serialize for InvalidVersion {
+            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("injected serialization failure"))
+            }
+        }
+
+        let dir = create_with_valid_file();
+        let result = DiscreteFileStoreNonVolatileJson::<u32, Record<u32, u32>>::new_versioned(
+            dir.path(),
+            InvalidVersion,
+        );
+        let error = result.err().expect("version serialization must fail");
+        assert!(error.to_string().contains("injected serialization failure"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a")).unwrap(),
+            VALID_DATA1
+        );
     }
 
     #[tokio::test]
